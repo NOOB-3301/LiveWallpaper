@@ -9,83 +9,43 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Version written into the Info.plists for a dry run (digits and dots)'
-        default: '0.0.0'
-        required: true
-      universal:
-        description: 'Build arm64 + x86_64'
-        type: boolean
-        default: false
 
 permissions:
   contents: write
 
 jobs:
   dmg:
-    # macos-26: the macOS 26 SDK has the Core Audio tap API the service uses for audio response.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
+      # The version lives in the source (VERSION in src/core); a tag has to agree with it.
       - name: Resolve version
         id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="${INPUT_VERSION:-0.0.0}"
-          fi
-          if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
-            echo "::error::'$VERSION' is not a version (use digits and dots, tag like v1.2.3)"
+          VERSION="$(sed -n 's/^pub const VERSION: str = "\([0-9.]*\)"$/\1/p' src/core/*.blood)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "${GITHUB_REF_NAME#v}" != "$VERSION" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but the source says $VERSION"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Version: $VERSION"
 
-      - name: Toolchain versions
+      # Pinned by checksum: the same compiler that built the release on a developer's Mac.
+      - name: Install Blood
         run: |
-          swift --version
-          xcodebuild -version
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-macos-arm64.tar.gz"
+          echo "cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a  blood.tar.gz" | shasum -a 256 -c
+          mkdir blood && tar -xzf blood.tar.gz -C blood
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm +111 | head -1)" >> "$GITHUB_PATH"
 
-      # Restore before installing the toolchain so a cached ~/.cargo/bin cannot overwrite a newer rustup.
-      - name: Cache cargo registry and scene renderer
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo
-            SceneRenderer/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('SceneRenderer/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+      - name: Tests
+        run: cd src && blood test
 
-      - name: Ensure stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
-
-      # The scene renderer, built and bindgen'd for Swift. It must come before `swift test`, because
-      # SwiftPM builds every target of the package.
-      - name: Build the scene renderer
-        run: scripts/build-scene-renderer.sh
-
-      - name: Tests (Core and SceneFormat)
-        run: swift test
-
-      - name: Build and assemble the app
+      - name: Build, assemble and verify the app
         env:
-          VERSION: ${{ steps.version.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
-          UNIVERSAL_INPUT: ${{ inputs.universal }}
-        run: |
-          # Tags and unset inputs build arm64 only; the input adds the x86_64 slice (build.sh passes it on
-          # to the renderer build, which merges both static libraries).
-          if [[ "$UNIVERSAL_INPUT" == "true" ]]; then export UNIVERSAL=1; else export UNIVERSAL=0; fi
-          ./build.sh
-
-      - name: Verify the bundle
-        run: scripts/verify-bundle.sh build/PaperFlow.app "${{ steps.version.outputs.version }}"
+        run: ./build.sh
 
       - name: Make the DMG
         run: scripts/make-dmg.sh build/PaperFlow.app "${{ steps.version.outputs.version }}"
@@ -106,9 +66,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           cat > release-notes.md <<'NOTES'
-          Renamed from Live Wallpaper. Your library, playlists and settings carry over and permissions stay
-          granted, because the app keeps its original bundle identifier. After installing, delete
-          `/Applications/LiveWallpaper.app` so macOS cannot launch or update the older copy.
+          PaperFlow is now written in [Blood](https://blood-lang.org): the scene renderer, the background service
+          and the settings window. Your library, playlists and settings carry over.
+
+          - Much smaller: the app is about 5 MB installed, was 24 MB.
+          - Scenes need less processor time than in 7.1.
+          - New settings window. Reorder playlists with the arrows; names and Steam Guard codes are asked in dialogs.
+          - The library shows still pictures instead of a live preview; Preview opens a larger view.
 
           Ad-hoc signed, not notarized. On first launch macOS will say it cannot verify the app:
           open System Settings > Privacy & Security, scroll down and press "Open Anyway" once, or run

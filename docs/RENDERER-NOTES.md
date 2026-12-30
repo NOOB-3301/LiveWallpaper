@@ -1,5 +1,10 @@
 # Inspiration notes
 
+> Written for the Rust renderer that `main` still holds. The Blood renderer in `src/scene/` is a port of
+> it: `x.rs` below is `src/scene/x.blood` now, `shader.rs` is `preprocess.blood`, `translate.blood` and
+> `program.blood`, `gpu.rs` is `src/gpu/`, naga is replaced by our own translator and QuickJS by
+> JavaScriptCore. The sources and rules are the same.
+
 This crate is original MIT code. We take ideas and format knowledge from other projects, but we
 write the code ourselves. Copying code, even a few lines, is not allowed. If a function was
 written while looking at another implementation, rewrite it from the idea alone and log it here.

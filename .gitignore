@@ -15,6 +15,3 @@ dist/
 WallpaperEngineAssets/
 SteamCMD/
 SteamHome/
-
-# Rust renderer build output
-SceneRenderer/target/

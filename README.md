@@ -7,57 +7,57 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-black)
 ![Apple silicon](https://img.shields.io/badge/Apple%20silicon-arm64-informational)
-![Rust](https://img.shields.io/badge/renderer-Rust%20%2B%20Metal-orange)
-![Swift](https://img.shields.io/badge/app-Swift%20%2B%20SwiftUI-F05138)
+![Blood](https://img.shields.io/badge/written%20in-Blood-dc2626)
 
 **Wallpaper Engine doesn't run on macOS. PaperFlow plays its scene and video wallpapers natively on your Mac, for free.**
 
-PaperFlow is a free, open-source (MIT) live wallpaper app for Apple silicon. Download wallpapers from the **Steam Workshop** with your own Steam account, or drop in your own videos. Set them on the desktop and the lock screen (macOS 26+), and rotate through a playlist on a timer. Scenes are drawn by our own Rust + Metal renderer that sleeps when nothing is moving, so it stays light on battery.
+PaperFlow is a free, open-source (MIT) live wallpaper app for Apple silicon. Download wallpapers from the **Steam Workshop** with your own Steam account, or drop in your own videos. Set them on the desktop and the lock screen (macOS 26+), and rotate through a playlist on a timer. Scenes are drawn by our own Metal renderer that sleeps when nothing is moving, so it stays light on battery.
 
 [Website](https://paperflowmac.vercel.app/) · [Download](https://github.com/NOOB-3301/LiveWallpaper/releases/latest) · [Wallpaper Engine on Mac](https://paperflowmac.vercel.app/wallpaper-engine-on-mac) · [Live lock screen](https://paperflowmac.vercel.app/live-lock-screen) · [Video vs scene](https://paperflowmac.vercel.app/animated-wallpaper-vs-video) · [FAQ](#faq) · [Architecture](ARCHITECTURE.md)
 
 If PaperFlow earns a place on your desktop, a ⭐ helps other Mac users find it.
 
-![PaperFlow settings window: a video wallpaper selected, with Set as Desktop / Lock Screen, rotation and scene frame-rate options](assets/screenshots/library-detail.png)
+![PaperFlow settings window: a video wallpaper selected, with Set as Desktop / Lock Screen, rotation and scene options](assets/screenshots/library-detail.png)
 
-## Resource Usage
+## Resource usage
 
-The following Activity Monitor snapshots show the memory footprint of the wallpaper processes in two common usage scenarios:
+Measured on an Apple silicon MacBook, macOS 26, with the background service on its own:
 
-![Activity Monitor showing wallpaper process memory usage while a scene is rendering](assets/screenshots/resource-usage-scene-rendering.svg)
+| | Processor (of one core) | Memory |
+|---|---|---|
+| A video wallpaper playing | about 0% | about 50 MB |
+| A scene wallpaper playing | about 7% | about 115 MB |
+| Settings window open, idle | about 0.1% | about 110 MB |
 
-![Activity Monitor showing wallpaper process memory usage while a video is playing](assets/screenshots/resource-usage-video-playing.svg)
+Drawing the same four scenes, version 8 takes 12 to 19% less processor time than version 7, which was written in Rust. The installed app is about 5 MB instead of 24 MB.
 
 ## Features
 
 - **Video wallpapers**: drop in MP4, MOV or M4V files; they play muted (or with sound) and loop on every display.
-- **Wallpaper Engine scenes on a Mac**: a from-scratch renderer for `.pkg` scene packages: layers, effects, bloom, particles, puppet animation, text, parallax, SceneScript (QuickJS) and audio-reactive properties.
+- **Wallpaper Engine scenes on a Mac**: a from-scratch renderer for `.pkg` scene packages: layers, effects, bloom, particles, puppet animation, text, parallax, SceneScript (JavaScriptCore) and audio-reactive properties.
 - **Steam Workshop browser**: browse Trending wallpapers, search, or paste a Workshop link; download with Valve's official SteamCMD and your own account.
 - **Desktop and lock screen**: set them separately or together. Live lock-screen video on macOS 26; on macOS 15 a still frame of the current video.
 - **Rotation**: cycle a playlist or your whole library every N seconds (minimum 5), independently for desktop and lock screen.
 - **Battery-friendly**: frame-rate cap, render scale, "pause on battery", "skip repeated frames", "update only when the scene changes", pause while the screen is locked or the desktop is covered.
 - **Menu bar control**: start/stop, pause, next wallpaper, mute and quit from a background service that keeps running after Settings closes.
-- **Native and small**: SwiftUI settings app plus an AppKit background service. No Electron, no web view, no Homebrew libraries.
+- **Native and small**: one language, [Blood](https://blood-lang.org), for the renderer, the background service and the settings window. Only macOS frameworks are linked. No Electron, no web view, no Homebrew libraries.
 
-## Screenshots
+## Steam Setup
 
-| | |
-|---|---|
-| ![Steam Workshop grid showing trending video and scene wallpapers with download buttons](assets/screenshots/workshop-browse.png) | ![Steam Workshop link lookup showing a scene wallpaper's tags, resolution, size and download button](assets/screenshots/workshop-lookup.png) |
-| **Workshop browser.** Trending, most subscribed and more, search that keeps your sort, Steam's genre tags, resolution and age-rating filters, saved searches. Web wallpapers are flagged as unsupported instead of failing after download. | **Paste a link.** Any Workshop URL or item number is looked up automatically and shows type, resolution, rating and size before you download. |
-| ![Steam Setup wizard: install SteamCMD, sign in to Steam, check Wallpaper Engine](assets/screenshots/steam-setup.png) | ![Empty wallpaper library with Choose Videos and Browse the Workshop buttons](assets/screenshots/library-empty.png) |
-| **Steam Setup.** Three steps: install SteamCMD (about 3 MB), sign in, check Wallpaper Engine. | **Library.** Drop videos anywhere on the window. Sidebar filters: All, Desktop, Lock Screen, Scenes. |
+![Steam Setup: install SteamCMD, sign in to Steam, check Wallpaper Engine](assets/screenshots/steam-setup.png)
+
+Three steps: install SteamCMD (about 3 MB, from Valve), sign in, check Wallpaper Engine. Your password and Steam Guard code go straight to SteamCMD through a terminal and are never stored.
 
 ## How the renderer works
 
-Video wallpapers use `AVPlayer`. Wallpaper Engine scenes use our own renderer in [`SceneRenderer/`](SceneRenderer/): a Rust library that draws into one `CAMetalLayer` per display, linked statically into the background service and called through [UniFFI](https://github.com/mozilla/uniffi-rs) (no helper process).
+Video wallpapers use `AVPlayer`. Wallpaper Engine scenes use our own renderer in [`src/scene/`](src/scene/), which draws into one `CAMetalLayer` per display inside the background service (no helper process).
 
 ### The render loop
 
-The renderer owns one thread, the Metal device and the scene. Swift only sends messages; calls never wait on drawing.
+The renderer owns one thread, the Metal device and the scene. The rest of the service only sends messages; calls never wait on drawing.
 
 ```
-Swift service ──commands──▶ channel ──▶ render thread
+service ───────commands──▶ channel ──▶ render thread
  (play, pause, fps, scale,              │
   properties, pointer, …)               ├─ idle?  block on recv()          → 0 % CPU
                                         └─ drawing? recv_timeout(next tick)
@@ -75,20 +75,15 @@ Swift service ──commands──▶ channel ──▶ render thread
 
 ### Shader pipeline: GLSL 1.20 to Metal
 
-Wallpaper Engine shaders are HLSL-flavoured GLSL 1.20. They are translated at load time and cached on disk by source hash, so a scene compiles once.
+Wallpaper Engine shaders are HLSL-flavoured GLSL 1.20. They are translated at load time by our own translator, straight to Metal Shading Language.
 
 ```
 WE shader (GLSL 1.20)
-   │  Rust rewriter (SceneRenderer/src/shader.rs)
-   │    • inline #include, apply [COMBO] values and uniform JSON annotations
-   │    • attribute / varying / uniform / sampler2D → explicit-binding declarations
-   │    • patch HLSL-only constructs (implicit conversions, mixed-size multiplies, inverse)
+   │  src/scene/preprocess.blood
+   │    inline #include, apply [COMBO] values and uniform JSON annotations
    ▼
-GLSL 4.50
-   │  naga  (glsl-in → validate)
-   ▼
-naga IR
-   │  naga  (msl-out)
+   │  src/scene/translate.blood
+   │    parse, type-check, apply HLSL's implicit conversions, lay out uniforms
    ▼
 Metal Shading Language ──▶ Metal pipeline
 ```
@@ -107,7 +102,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the process, IPC and bridge diagram.
 ## Usage
 
 - Add videos by dropping them on the window or with Add Videos (⌘O). The first item is selected automatically.
-- The preview shows the selected item, muted and looping.
+- The column on the right shows the selected item and its settings; **Preview** opens a larger view.
 - **Set as Desktop**, **Set as Lock Screen** or **Set as Both** assigns the selected item. Scenes can only be used on the Desktop; the lock screen needs a video.
 - Rotation cycles through the playlist, or the library when no playlist is set, in list order. Set how often it switches (minimum 5 seconds). Rotation needs at least two wallpapers.
 - **Same for both** (on by default) shares the selection and rotation settings between Desktop and Lock Screen. Turn it off to configure them separately.
@@ -121,9 +116,9 @@ Everything the app installs stays in `~/Library/Application Support/LiveWallpape
 
 - macOS 15 or later on Apple silicon.
 - Live lock-screen video on macOS 26 or later. On macOS 15 the lock screen uses a still frame of the current video instead.
-- To build from source: macOS 26 with Xcode 26 or matching Command Line Tools, and Rust stable (rustup). No Homebrew libraries are needed.
+- To build from source: macOS 26 with Xcode 26 or matching Command Line Tools, and [Blood](https://blood-lang.org) 0.0.27. No Homebrew libraries are needed.
 
-Release builds are arm64. `UNIVERSAL=1 ./build.sh` adds an x86_64 slice (it needs `rustup target add x86_64-apple-darwin`).
+Release builds are arm64.
 
 ## Build and run
 
@@ -132,23 +127,15 @@ Release builds are arm64. `UNIVERSAL=1 ./build.sh` adds an x86_64 slice (it need
 open build/PaperFlow.app
 ```
 
-`build.sh` first runs `scripts/build-scene-renderer.sh`, which builds the scene renderer (`SceneRenderer/target/release/libscene_renderer.a`) and regenerates its UniFFI Swift bindings in `Sources/SceneBridge`. It then builds the two Swift products and assembles `build/PaperFlow.app` with `PaperFlowService.app` nested at `Contents/Library/LoginItems/`, and signs both ad hoc.
+`build.sh` checks and builds the two programs, assembles `build/PaperFlow.app` with `PaperFlowService.app` nested at `Contents/Library/LoginItems/`, signs both ad hoc and verifies the result. Run the app through the `.app` bundle: both programs need their `Info.plist`. The version is `VERSION` in `src/core/`.
 
-Run the app through the `.app` bundle. `swift run` does not work, because both products need their `Info.plist`.
+`cd src && blood test` runs the tests.
 
-Useful options:
-
-- `CONFIG=debug ./build.sh` builds a debug variant.
-- `VERSION=1.2.3 BUILD_NUMBER=45 ./build.sh` stamps a version into both bundles.
-- `swift test` runs the Core and SceneFormat tests after the renderer has been built.
-
-The build checks that Settings never links the old scene engine and that the service never links SwiftUI or the old in-repo scene engine. The service does link Metal and `SceneBridge` for scenes.
-
-`scripts/make-dmg.sh build/PaperFlow.app 1.2.3` packs the app into `dist/PaperFlow-1.2.3.dmg` with an Applications shortcut and a SHA-256 file. Pushing a tag such as `v1.2.3` runs the `release` workflow on a macOS 26 runner and attaches the DMG to a GitHub Release.
+`scripts/make-dmg.sh build/PaperFlow.app 8.0.0` packs the app into `dist/PaperFlow-8.0.0.dmg` with an Applications shortcut and a SHA-256 file. Pushing a tag such as `v8.0.0` runs the `release` workflow on a macOS 26 runner and attaches the DMG to a GitHub Release.
 
 ## Architecture
 
-Two processes: the SwiftUI **PaperFlow** (Settings) app, which plays nothing, and the nested AppKit **PaperFlowService**, which owns playback, the lock screen, rotation timers, the Unix socket and `state.json`. Settings sends commands to the service over the socket and never imports `SceneBridge`. The Rust renderer is statically linked into the service, not a separate process. Full diagram, state ownership and option mapping: [ARCHITECTURE.md](ARCHITECTURE.md).
+Two processes: **PaperFlow**, the settings window, which plays nothing, and the nested **PaperFlowService**, which owns playback, the lock screen, rotation timers, the Unix socket and `state.json`. The window sends commands to the service over the socket. Details: [ARCHITECTURE.md](ARCHITECTURE.md). The Swift and Rust version lives on the `main` branch.
 
 ## FAQ
 

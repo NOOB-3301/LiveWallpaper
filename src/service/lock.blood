@@ -170,8 +170,11 @@ priv fn returned(videos: str, backups: str) -> bool needs { pf.core.Where, std.s
     moved
 }
 
+/// A home of its own: this test removes it, and others run at the same time.
+priv layer LockHome: pf.core.Where needs { pf.core.Me } { fn home() -> str { "/private/tmp/paperflow-lock-test-${pf.core.Me.uid()}" } }
+
 test "the Aerials make room, keep their marks, and come back" {
-    provide { Files, pf.core.Me, pf.core.TestHome, std.sys.SystemFs } {
+    provide { Files, pf.core.Me, LockHome, std.sys.SystemFs } {
         let home = pf.core.Where.home()
         let _ = try { std.sys.Fs.remove_tree(home)? }
         defer { let _ = try { std.sys.Fs.remove_tree(home)? } }

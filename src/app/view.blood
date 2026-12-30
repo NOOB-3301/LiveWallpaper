@@ -301,7 +301,11 @@ priv fn card(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item, w: f32) {
             show_picture(mut v, l, a, "i:${i.id}", if i.is_scene() { "sparkles" } else { "film" }, w - 14.0, (w - 14.0) * 0.5625, 8.0)
             if a.ticking { mark(mut v, l, a.ticked.any { x => x == i.id }) } else if a.is_playing(i.id) {
                 let s = v.style(ui.Style { pad: ui.Insets.all(6.0) })
-                v.col("live", ui.Box { w: .Hug, style: s }) { mut v => ui.kit.badge(mut v, "b", "Playing", .Ok, l.m) }
+                // The badge is see-through, so it needs a ground of its own on a light picture.
+                let ground = v.style(ui.Style { bg: .Some(l.t.surface), radius: 6.0 })
+                v.col("live", ui.Box { w: .Hug, style: s }) { mut v =>
+                    v.col("ground", ui.Box { w: .Hug, style: ground }) { mut v => ui.kit.badge(mut v, "b", "Playing", .Ok, l.m) }
+                }
             }
         }
         v.col("words", ui.Box { gap: 1.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>

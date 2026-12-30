@@ -2,104 +2,38 @@ name: build
 
 on:
   push:
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  rust-renderer:
-    name: scene renderer (rust)
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
-
-      # Restore before installing the toolchain so a cached ~/.cargo/bin cannot overwrite a newer rustup.
-      - name: Cache cargo registry and build output
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo
-            SceneRenderer/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('SceneRenderer/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Ensure stable Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustc --version
-          cargo --version
-
-      # The offline build/test/clippy steps need a warm registry; this fetch is the only online cargo step.
-      - name: Fetch Rust dependencies
-        working-directory: SceneRenderer
-        run: cargo +stable fetch --locked
-
-      - name: Build the scene renderer (offline)
-        working-directory: SceneRenderer
-        run: cargo +stable build --offline --release
-
-      - name: Unit tests (offline)
-        working-directory: SceneRenderer
-        run: cargo +stable test --offline
-
-      - name: Clippy (offline)
-        working-directory: SceneRenderer
-        run: cargo +stable clippy --offline --all-targets -- -D warnings
-
   build:
-    # One arm64 runner with the macOS 26 SDK (the audio tap needs the macOS 14.2+ Core Audio API).
     name: build (macos-26)
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
-      - name: Toolchain versions
+      # Pinned by checksum: the same compiler that built the release on a developer's Mac.
+      - name: Install Blood
         run: |
-          swift --version
-          xcodebuild -version
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-macos-arm64.tar.gz"
+          echo "cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a  blood.tar.gz" | shasum -a 256 -c
+          mkdir blood && tar -xzf blood.tar.gz -C blood
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm +111 | head -1)" >> "$GITHUB_PATH"
 
-      - name: Cache cargo registry and scene renderer
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo
-            SceneRenderer/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('SceneRenderer/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Ensure stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy
-
-      - name: Fetch scene renderer dependencies
-        working-directory: SceneRenderer
-        run: cargo +stable fetch --locked
-
-      # The service links the scene renderer (SceneBridge), so its static library has to exist before
-      # any Swift build, including `swift test` (SwiftPM builds every target of the package).
-      - name: Build the scene renderer (offline)
-        run: OFFLINE=1 scripts/build-scene-renderer.sh
-
-      - name: Swift build (release)
-        run: swift build -c release
-
-      # Core and SceneFormat (XCTest), plus the service's lock screen and the app's preview player (Swift Testing).
       - name: Tests
-        run: swift test
+        run: cd src && blood --version && blood test
 
-      - name: Package app bundle
+      - name: Build, assemble and verify the app
         run: ./build.sh
 
-      - name: Verify bundle layout (app + service)
-        run: scripts/verify-bundle.sh build/PaperFlow.app
-
-      - name: Zip app bundle
+      - name: Zip the app
         run: ditto -c -k --keepParent build/PaperFlow.app PaperFlow-macos-26.zip
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: PaperFlow-macos-26
           path: PaperFlow-macos-26.zip
