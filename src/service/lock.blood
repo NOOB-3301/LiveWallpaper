@@ -1,0 +1,201 @@
+/// The lock screen. From macOS 26 on it plays Apple's Aerial movies: ours take the place of every
+/// downloaded one, and the originals wait in `Backups` until the wallpaper stops. Before that a
+/// still picture has to do.
+namespace pf.service
+
+pub shareable extern service Files {
+    // Paths are bytes that end in zero.
+    fn clone(@ptr from_: [u8], @ptr to: [u8], state: u64, flags: u32) -> i32 = "copyfile"
+    fn attribute(@ptr path: [u8], @ptr name: [u8], mut out: [u8], at: u32, options: i32) -> i64 = "getxattr"
+    fn set_attribute(@ptr path: [u8], @ptr name: [u8], value: [u8], at: u32, options: i32) -> i32 = "setxattr"
+    @objc("operatingSystemVersion") fn version(process: pf.mac.Id) -> Version;
+}
+@derive(Copy) @repr(C) pub struct Version { major: i64, minor: i64, patch: i64 }
+
+/// macOS 26 calls itself 16 to programs built with an older SDK.
+pub fn plays_movies() -> bool needs { pf.mac.Objc, pf.mac.Av, Files } { Files.version(pf.mac.Av.process(pf.mac.class(c"NSProcessInfo"))).major >= 16 }
+
+priv fn zeroed(s: str) -> Vec<u8> { let v = std.bytes.of_str(s); v.push(0); v }
+
+/// Something for the lock screen. `ticket` is what `wanted` was when it was ordered.
+pub enum Chore {
+    /// Puts the movie at `path` there.
+    Movie { ticket: u64, path: str }
+    /// Films a scene first, unless that was done before.
+    Scene { ticket: u64, item: pf.core.Item, w: u64, h: u64 }
+}
+pub fn Chore.ticket(c: Chore) -> u64 { match c { .Movie { ticket, .. } => ticket, .Scene { ticket, .. } => ticket } }
+
+pub enum Report {
+    Done { ticket: u64 }
+    /// The Mac plays no movies there: show this picture instead.
+    Still { ticket: u64, path: str }
+    Failed { ticket: u64, why: str, scene: bool }
+}
+
+/// The thread that makes the movies. Only the newest order counts, so `wanted` going up ends whatever
+/// it is doing. It stops when the channel closes.
+pub fn work(chores: std.sync.Channel<Chore>, wanted: std.sync.Atomic<u64>, locked: std.sync.Atomic<bool>, report: (move Report) -> ())
+    needs { std.sys.Host, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio, Files } {
+    let done = Done.new()
+    let movies = plays_movies()
+    let free: u64 = 0
+    loop {
+        let c = chores.recv() ?? { return }
+        // Every movie is hundreds of megabytes on disk, so a fast playlist gets one in half a minute.
+        loop {
+            let now = std.sys.Clock.now()
+            match chores.recv_timeout(if free > now { free - now } else { 0 }) {
+                .Ok(next) => c = next
+                .Err(e) => { if e is .Timeout { break }; return }
+            }
+        }
+        let ticket = c.ticket()
+        if wanted.load(.Acquire) != ticket { continue }
+        let scene = c is .Scene { .. }
+        let r = try { deliver(c, movies, done, wanted, locked)? }
+        free = std.sys.Clock.now() + 30_000_000_000
+        // Whoever overtook this order does not want to hear about it.
+        if wanted.load(.Acquire) != ticket { free = 0; continue }
+        match move r {
+            .Ok(path) => report(if movies { .Done { ticket } } else { .Still { ticket, path } })
+            .Err(e) => report(.Failed { ticket, why: e.why, scene })
+        }
+    }
+}
+
+priv fn deliver(c: Chore, movies: bool, done: Done, wanted: std.sync.Atomic<u64>, locked: std.sync.Atomic<bool>) -> str
+    needs { std.sys.Host, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio, Files } fails { Trouble } {
+    let ticket = c.ticket()
+    let video = match c {
+        .Movie { path, .. } => path.clone()
+        .Scene { item, w, h, .. } => {
+            if !filmed(item, w, h) {
+                let shot = film(item, w, h, done) { wanted.load(.Acquire) != ticket }?
+                if !shot { return "" }
+            }
+            film_path(item, w, h)
+        }
+    }
+    if movies {
+        let file = "${pf.core.support()}/${TEMPORARY}$ticket.mov"
+        tile(video, file, done)?
+        let r = try { install(file, ticket, wanted)? }
+        let _ = try { std.sys.Fs.remove(file)? }
+        match move r { .Ok(_) => {}, .Err(e) => fail e }
+        // While the screen is locked a restart would turn it black; unlocking restarts them.
+        if !locked.load(.Acquire) { restart() }
+        return ""
+    }
+    // The system remembers pictures by their path, so each gets a new one.
+    let folder = "${pf.core.support()}/Stills"
+    let _ = try { std.sys.Fs.make_dir_all(folder)? }
+    let picture = "$folder/still-${std.sys.Clock.wall().ns}.jpg"
+    still(video, picture)?
+    picture
+}
+
+priv const TEMPORARY: str = "lockscreen-"
+
+/// Starts the system's wallpaper programs afresh, which makes them open the new files.
+pub fn restart() needs { std.sys.Process } {
+    for name in ["WallpaperAerialsExtension", "WallpaperAgent"] {
+        let _ = try { std.sys.Process.run_status(std.sys.Command { args: [name.clone()], ..std.sys.command("/usr/bin/killall") })? }
+    }
+}
+
+/// Puts `file` in the place of every Aerial, unless `ticket` is no longer the one wanted.
+priv fn install(file: str, ticket: u64, wanted: std.sync.Atomic<u64>) needs { std.sys.Env, std.sys.Fs, Files } fails { Trouble } {
+    let (videos, backups) = (pf.core.aerials(), pf.core.backups())
+    let r = try { std.sys.Fs.with_lock("${pf.core.support()}/aerials.lock", .Exclusive) {
+        if wanted.load(.Acquire) != ticket { Option<str>.None } else { swap(file, videos, backups) }
+    }? }
+    match move r {
+        .Ok(.None) => {}
+        .Ok(.Some(why)) => fail Trouble { why }
+        .Err(_) => fail trouble("Couldn't install the video on the lock screen: the files are in use.")
+    }
+}
+
+/// There is no telling which Aerial the lock screen, a display or a Space plays, so all are replaced.
+priv fn swap(file: str, videos: str, backups: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, Files } {
+    let slots = [f.name.clone() for f in std.sys.Fs.list(videos) ?? [] if !f.name.starts_with(".") && std.text.ascii_lower_str(f.name).ends_with(".mov")]
+    if slots.is_empty() { return .Some("No Apple Aerial wallpaper is downloaded yet. Open System Settings → Wallpaper, pick an Aerial, wait for it to download and leave it selected, then try again.") }
+    // Written down before anything moves, so a crash cannot strand Apple's originals.
+    pf.core.change_record() { mut r =>
+        for s in slots { if !(r.aerial_slots.any { x => x == s }) { r.aerial_slots.push(s.clone()) } }
+        r.aerial_slots.sort()
+    }
+    let r = try {
+        std.sys.Fs.make_dir_all(backups)?
+        for s in slots { if !std.sys.Fs.exists("$backups/$s")? { std.sys.Fs.rename("$videos/$s", "$backups/$s")? } }
+        for s in slots {
+            // Clones share their data on disk. Each carries the marks of the one it stands in for: the
+            // system downloads an Aerial again, over ours, when these are not what it expects.
+            let copy = "$file.$s"
+            if Files.clone(zeroed(file), zeroed(copy), 0, 0x1000000) != 0 { let _ = std.sys.Fs.copy_file(file, copy)? }
+            for name in ["SourceURL", "LastETag"] { copy_attribute(name, "$backups/$s", copy) }
+            std.sys.Fs.rename(copy, "$videos/$s")?
+        }
+    }
+    if r is .Err(e) { .Some("Couldn't install the video on the lock screen: ${e.path} could not be written.") } else { .None }
+}
+
+priv fn copy_attribute(name: str, from: str, to: str) needs { Files } {
+    let value: Vec<u8> = Vec.filled(4096, 0)
+    let n = Files.attribute(zeroed(from), zeroed(name), mut value, 0, 0)
+    if n > 0 { let _ = Files.set_attribute(zeroed(to), zeroed(name), value.view_of()[0..n.to_u64()], 0, 0) }
+}
+
+/// Gives the Aerials back; `true` when there were any. Those that wait in `Backups` count even when
+/// no record of them is left. What fails stays on the record for the next time.
+pub fn give_back() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let (videos, backups) = (pf.core.aerials(), pf.core.backups())
+    let r = try { std.sys.Fs.with_lock("${pf.core.support()}/aerials.lock", .Exclusive) { returned(videos, backups) }? }
+    r is .Ok(true)
+}
+
+priv fn returned(videos: str, backups: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let had = !pf.core.load_record().aerial_slots.is_empty()
+    let left: Vec<str> = []
+    let moved = false
+    for f in std.sys.Fs.list(backups) ?? [] {
+        if !std.text.ascii_lower_str(f.name).ends_with(".mov") { continue }
+        if (try { std.sys.Fs.rename("$backups/${f.name}", "$videos/${f.name}")? }) is .Ok(_) { moved = true } else { left.push(f.name.clone()) }
+    }
+    if had || !left.is_empty() { pf.core.change_record() { mut r => r.aerial_slots = left.clone() } }
+    for f in std.sys.Fs.list(pf.core.support()) ?? [] {
+        if f.name.starts_with(TEMPORARY) { let _ = try { std.sys.Fs.remove("${pf.core.support()}/${f.name}")? } }
+    }
+    moved
+}
+
+test "the Aerials make room, keep their marks, and come back" {
+    provide { Files, std.sys.Env.Test, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.with_prefix("aerials")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("HOME", t.path())
+        let (videos, backups) = (pf.core.aerials(), pf.core.backups())
+        std.sys.Fs.make_dir_all(videos)?
+        std.sys.Fs.make_dir_all(pf.core.support())?
+        for s in ["a.mov", "b.MOV"] {
+            std.sys.Fs.write("$videos/$s", std.bytes.of_str("apple $s"))?
+            assert Files.set_attribute(zeroed("$videos/$s"), zeroed("SourceURL"), std.bytes.of_str("from $s"), 0, 0) == 0
+        }
+        let wanted: std.sync.Atomic<u64> = std.sync.Atomic.new(2)
+        let ours = "${pf.core.support()}/lockscreen-1.mov"
+        std.sys.Fs.write(ours, std.bytes.of_str("ours"))?
+        install(ours, 1, wanted)?
+        assert std.sys.Fs.read_text("$videos/a.mov")? == "apple a.mov"
+        // Twice, as when the wallpaper changes: the backup must stay Apple's.
+        for _ in 0..2 { install(ours, 2, wanted)? }
+        assert std.sys.Fs.read_text("$videos/b.MOV")? == "ours" && std.sys.Fs.read_text("$backups/b.MOV")? == "apple b.MOV"
+        let mark: Vec<u8> = Vec.filled(64, 0)
+        let n = Files.attribute(zeroed("$videos/b.MOV"), zeroed("SourceURL"), mut mark, 0, 0)
+        assert n == 10 && std.text.from_utf8_lossy(mark.view_of()[0..10]) == "from b.MOV"
+        assert pf.core.load_record().aerial_slots == ["a.mov", "b.MOV"]
+        assert give_back() && !give_back()
+        assert std.sys.Fs.read_text("$videos/a.mov")? == "apple a.mov" && !std.sys.Fs.exists(ours)?
+        assert pf.core.load_record().aerial_slots.is_empty()
+    }
+}

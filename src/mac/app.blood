@@ -88,7 +88,7 @@ pub shareable extern service App {
 
     // Blocks, laid out by hand: see `block`.
     @c_symbol("_NSConcreteGlobalBlock") fn block_class() -> std.ffi.Ptr<u8>;
-    @c_symbol("pf_give") fn give_imp() -> std.ffi.CFn<fn(Id, Id) -> ()>;
+    @c_symbol("pf_give") fn give_imp() -> std.ffi.CFn<fn(Id, u64) -> ()>;
     @c_symbol("pf_button") fn button_imp() -> std.ffi.CFn<fn(Id, Id) -> ()>;
     fn calloc(n: u64, size: u64) -> u64 = "calloc"
     fn poke(to: u64, @ptr words: [u64], bytes: u64) -> u64 = "memcpy"
@@ -125,20 +125,20 @@ pub fn action_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, sender: Id) { provide { Obj
 @c_fn("pf_watch")
 pub fn watch_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, _path: u64, _of: u64, _change: u64, context: u64) { provide { Objc, App } { send(2, context.to_i64()) } }
 
-/// An Objective-C block that calls `f` and carries one word for it. It is marked as a constant of the
+/// An Objective-C block that runs `code` and carries one word for it. It is marked as a constant of the
 /// program, so the system never copies or frees it: make each kind once and keep it.
-priv fn block(f: std.ffi.CFn<fn(Id, Id) -> ()>, word: u64) -> Id needs { App } {
+priv fn block(code: u64, word: u64) -> Id needs { App } {
     let at = App.calloc(1, 56)
     // Class, flags (global), code, descriptor, our word; then the descriptor: reserved, size.
-    let _ = App.poke(at, [App.block_class().raw(), 0x10000000, f.raw(), at + 40, word, 0, 40], 56)
+    let _ = App.poke(at, [App.block_class().raw(), 0x10000000, code, at + 40, word, 0, 40], 56)
     Id { raw: at }
 }
 
-/// A block that gives `s` back each time a frame has been on screen.
-pub fn giver(s: Id) -> Id needs { App } { block(App.give_imp(), s.raw) }
+/// A block that gives `s` back each time it is called: when a frame has been on screen, or work is done.
+pub fn giver(s: Id) -> Id needs { App } { block(App.give_imp().raw(), s.raw) }
 
 @c_fn("pf_give")
-pub fn give_imp(self_: Id, _drawable: Id) {
+pub fn give_imp(self_: Id, _what: u64) {
     provide { App } {
         let s: u64 = 0
         let _ = App.peek(mut s, self_.raw + 32, 8)
@@ -147,7 +147,7 @@ pub fn give_imp(self_: Id, _drawable: Id) {
 }
 
 /// A block that reports the left button, for `App.monitor`.
-pub fn button_block() -> Id needs { App } { block(App.button_imp(), 0) }
+pub fn button_block() -> Id needs { App } { block(App.button_imp().raw(), 0) }
 
 @c_fn("pf_button")
 pub fn button_imp(_self: Id, event: Id) { provide { Objc, App } { send(3, if App.event_type(event) == 1 { 1 } else { 0 }) } }

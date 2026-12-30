@@ -1,0 +1,234 @@
+/// Movies for the lock screen, which plays nothing else: a scene is filmed once for each screen size,
+/// and any movie is repeated until it is about as long as one of Apple's.
+namespace pf.service
+
+pub shareable extern service Studio {
+    fn plus(move a: pf.mac.Time, move b: pf.mac.Time) -> pf.mac.Time = "CMTimeAdd"
+    @objc("composition") fn composition(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("addMutableTrackWithMediaType:preferredTrackID:") fn add_track(c: pf.mac.Id, kind: pf.mac.Id, id: i32) -> Option<pf.mac.Id>;
+    @objc("timeRange") fn range(track: pf.mac.Id) -> pf.mac.Span;
+    @objc("insertTimeRange:ofTrack:atTime:error:") fn insert(track: pf.mac.Id, move r: pf.mac.Span, of: pf.mac.Id, move at: pf.mac.Time, error: Option<pf.mac.Id>) -> bool;
+    @objc("preferredTransform") fn transform(track: pf.mac.Id) -> Affine;
+    @objc("setPreferredTransform:") fn set_transform(track: pf.mac.Id, move t: Affine);
+    @objc("exportSessionWithAsset:presetName:") fn export(class: pf.mac.Id, asset: pf.mac.Id, preset: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setOutputURL:") fn set_url(e: pf.mac.Id, url: pf.mac.Id);
+    @objc("setOutputFileType:") fn set_type(e: pf.mac.Id, kind: pf.mac.Id);
+    @objc("setShouldOptimizeForNetworkUse:") fn set_index_first(e: pf.mac.Id, on: bool);
+    @objc("exportAsynchronouslyWithCompletionHandler:") fn run(e: pf.mac.Id, done: pf.mac.Id);
+    @objc("status") fn status(o: pf.mac.Id) -> i64;
+    @objc("error") fn error(o: pf.mac.Id) -> Option<pf.mac.Id>;
+
+    @objc("assetWriterWithURL:fileType:error:") fn writer(class: pf.mac.Id, url: pf.mac.Id, kind: pf.mac.Id, error: Option<pf.mac.Id>) -> Option<pf.mac.Id>;
+    @objc("assetWriterInputWithMediaType:outputSettings:") fn input(class: pf.mac.Id, kind: pf.mac.Id, settings: pf.mac.Id) -> pf.mac.Id;
+    @objc("setExpectsMediaDataInRealTime:") fn set_live(i: pf.mac.Id, on: bool);
+    @objc("assetWriterInputPixelBufferAdaptorWithAssetWriterInput:sourcePixelBufferAttributes:") fn adaptor(class: pf.mac.Id, input: pf.mac.Id, attributes: pf.mac.Id) -> pf.mac.Id;
+    @objc("canAddInput:") fn can_add(w: pf.mac.Id, i: pf.mac.Id) -> bool;
+    @objc("addInput:") fn add_input(w: pf.mac.Id, i: pf.mac.Id);
+    @objc("startWriting") fn start(w: pf.mac.Id) -> bool;
+    @objc("startSessionAtSourceTime:") fn begin(w: pf.mac.Id, move t: pf.mac.Time);
+    @objc("isReadyForMoreMediaData") fn ready(i: pf.mac.Id) -> bool;
+    @objc("pixelBufferPool") fn pool(a: pf.mac.Id) -> Option<pf.mac.Id>;
+    fn pool_take(allocator: Option<pf.mac.Id>, pool: pf.mac.Id, mut out: u64) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
+    fn lock(picture: pf.mac.Id, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    fn unlock(picture: pf.mac.Id, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
+    fn memory(picture: pf.mac.Id) -> u64 = "CVPixelBufferGetBaseAddress"
+    fn row(picture: pf.mac.Id) -> u64 = "CVPixelBufferGetBytesPerRow"
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") fn read(t: pf.mac.Id, to: u64, row: u64, move r: pf.gpu.Region, level: u64);
+    @objc("appendPixelBuffer:withPresentationTime:") fn append(a: pf.mac.Id, picture: pf.mac.Id, move t: pf.mac.Time) -> bool;
+    @objc("markAsFinished") fn finish_input(i: pf.mac.Id);
+    @objc("finishWritingWithCompletionHandler:") fn finish(w: pf.mac.Id, done: pf.mac.Id);
+    @objc("cancelWriting") fn cancel(w: pf.mac.Id);
+
+    @objc("initWithAsset:") fn stills(o: pf.mac.Id, asset: pf.mac.Id) -> pf.mac.Id;
+    @objc("setAppliesPreferredTrackTransform:") fn set_upright(g: pf.mac.Id, on: bool);
+    @objc("copyCGImageAtTime:actualTime:error:") fn still(g: pf.mac.Id, move t: pf.mac.Time, actual: Option<pf.mac.Id>, error: Option<pf.mac.Id>) -> Option<pf.mac.Id>;
+    fn picture_file(url: pf.mac.Id, kind: pf.mac.Id, n: u64, options: Option<pf.mac.Id>) -> Option<pf.mac.Id> = "CGImageDestinationCreateWithURL"
+    fn picture_add(d: pf.mac.Id, image: pf.mac.Id, options: Option<pf.mac.Id>) = "CGImageDestinationAddImage"
+    fn picture_save(d: pf.mac.Id) -> bool = "CGImageDestinationFinalize"
+}
+@derive(Copy) @repr(C) pub struct Affine { a: f64, b: f64, c: f64, d: f64, x: f64, y: f64 }
+
+/// Why something for the lock screen did not work, in words for the menu.
+pub struct Trouble { why: str }
+priv fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+priv fn reason(o: pf.mac.Id) -> str needs { pf.mac.Objc, Studio } {
+    match Studio.error(o) { .Some(e) => pf.mac.text(pf.mac.Objc.message(e)), .None => "the movie could not be written." }
+}
+
+/// Goes up when a scene looks different than before, which makes every film stale.
+priv const LOOK: i64 = 5
+priv const RATE: u64 = 30
+priv const LENGTH: u64 = 10
+
+/// What `lock-WxH.json` says about the film next to it.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct Slate { engine_revision: i64, width: u64, height: u64, fps: u64, loop_seconds: f64, source_stamp: str, created_at: f64 = 0.0 }
+
+/// Changes when the wallpaper is downloaded again with new content.
+priv fn stamp(path: str) -> str needs { std.sys.Fs } {
+    match try { std.sys.Fs.stat(path)? } { .Ok(s) => "${s.len}-${s.modified.ns / 1000000000}", .Err(_) => "" }
+}
+
+pub fn film_path(item: pf.core.Item, w: u64, h: u64) -> str { "${item.folder()}/lock-${w}x${h}.mov" }
+
+pub fn filmed(item: pf.core.Item, w: u64, h: u64) -> bool needs { std.sys.Fs } {
+    let video = film_path(item, w, h)
+    let size = match try { std.sys.Fs.stat(video)? } { .Ok(s) => s.len, .Err(_) => 0 }
+    let s: Slate = std.json.decode(std.sys.Fs.read_text("${video[0..video.len() - 4]}.json") ?? "") ?? { return false }
+    size > 0 && s.engine_revision == LOOK && s.width == w && s.height == h && s.source_stamp == stamp(item.path)
+}
+
+/// Films `item`, or gives `false` as soon as `stale` says nobody wants it any more.
+pub fn film(item: pf.core.Item, w: u64, h: u64, done: Done, stale: () -> bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio } fails { Trouble } {
+    let video = film_path(item, w, h)
+    let base = video[0..video.len() - 4].clone()
+    let partial = "$base.partial.mov"
+    let source = stamp(item.path)
+    let _ = try { std.sys.Fs.remove(partial)? }
+    let opened = try { pf.scene.open(item.path)? }
+    let e = match move opened { .Ok(e) => e, .Err(x) => fail Trouble { why: x.msg } }
+    // The film runs for weeks: a clock in it would stand still.
+    e.hide_scripted = true
+    let r = shoot(mut e, partial, w, h, done, stale)
+    e.close()
+    let whole = match r { .Shot => true, .Stale => false, .Bad(why) => { let _ = try { std.sys.Fs.remove(partial)? }; fail Trouble { why: "Couldn’t make the lock screen video: $why" } } }
+    if !whole { let _ = try { std.sys.Fs.remove(partial)? }; return false }
+    let slate = std.json.encode(Slate { engine_revision: LOOK, width: w, height: h, fps: RATE, loop_seconds: LENGTH.to_f64(), source_stamp: source, created_at: std.sys.Clock.wall().ns.to_f64() / 1000000000.0 })
+    let kept = try { std.sys.Fs.rename(partial, video)?; std.sys.Fs.write_atomic("$base.json", std.bytes.of_str(slate))? }
+    if kept is .Err(_) { fail trouble("Couldn’t save the lock screen video.") }
+    // Films for screens of another size are no longer of use.
+    let keep = "lock-${w}x${h}."
+    for f in std.sys.Fs.list(item.folder()) ?? [] {
+        if f.name.starts_with("lock-") && !f.name.starts_with(keep) { let _ = try { std.sys.Fs.remove("${item.folder()}/${f.name}")? } }
+    }
+    true
+}
+
+/// What the system signals when it has finished a movie.
+@derive(Copy)
+pub struct Done { signal: pf.mac.Id, block: pf.mac.Id }
+pub fn Done.new() -> Done needs { pf.mac.App } { let signal = pf.mac.App.semaphore(0); Done { signal, block: pf.mac.giver(signal) } }
+priv fn Done.wait(d: Done) needs { pf.mac.App } { let _ = pf.mac.App.take(d.signal, std.u64.MAX) }
+
+priv enum Take { Shot, Stale, Bad(str) }
+
+priv fn shoot(mut e: pf.scene.Engine, file: str, w: u64, h: u64, done: Done, stale: () -> bool) -> Take
+    needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio } {
+    let pool = pf.mac.Objc.pool_push()
+    defer pf.mac.Objc.pool_pop(pool)
+    let settings = dictionary()
+    pf.mac.Objc.put(settings, pf.mac.word("hvc1"), pf.mac.word("AVVideoCodecKey"))
+    put_number(settings, "AVVideoWidthKey", w)
+    put_number(settings, "AVVideoHeightKey", h)
+    let pixels = dictionary()
+    put_number(pixels, "PixelFormatType", 0x42475241)
+    put_number(pixels, "Width", w)
+    put_number(pixels, "Height", h)
+    let .Some(writer) = Studio.writer(pf.mac.class(c"AVAssetWriter"), url(file), pf.mac.word(MOVIE), .None) else { return .Bad("the file could not be created.") }
+    let input = Studio.input(pf.mac.class(c"AVAssetWriterInput"), pf.mac.word("vide"), settings)
+    Studio.set_live(input, false)
+    let adaptor = Studio.adaptor(pf.mac.class(c"AVAssetWriterInputPixelBufferAdaptor"), input, pixels)
+    if !Studio.can_add(writer, input) { return .Bad("this Mac has no encoder for it.") }
+    Studio.add_input(writer, input)
+    if !Studio.start(writer) { return .Bad(reason(writer)) }
+    Studio.begin(writer, pf.mac.Av.time(0.0, RATE.to_i32()))
+    let readable = try { e.gpu.readable(w, h)? }
+    let t = match move readable { .Ok(t) => t, .Err(x) => { Studio.cancel(writer); return .Bad(x.msg) } }
+    defer pf.mac.Objc.release(t)
+    for i in 0..RATE * LENGTH {
+        if stale() { Studio.cancel(writer); return .Stale }
+        let p = pf.mac.Objc.pool_push()
+        let bad = expose(mut e, i, pf.gpu.Target { t, w, h }, input, adaptor)
+        pf.mac.Objc.pool_pop(p)
+        if bad is .Some(why) { Studio.cancel(writer); return .Bad(why.clone()) }
+    }
+    Studio.finish_input(input)
+    Studio.finish(writer, done.block)
+    done.wait()
+    if Studio.status(writer) == 2 { .Shot } else { .Bad(reason(writer)) }
+}
+
+priv const MOVIE: str = "com.apple.quicktime-movie"
+priv fn url(path: str) -> pf.mac.Id needs { pf.mac.Objc } { pf.mac.Objc.file_url(pf.mac.class(c"NSURL"), pf.mac.word(path)) }
+priv fn dictionary() -> pf.mac.Id needs { pf.mac.Objc } { pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMutableDictionary"))) }
+priv fn put_number(d: pf.mac.Id, key: str, v: u64) needs { pf.mac.Objc } { pf.mac.Objc.put(d, pf.mac.Objc.integer(pf.mac.class(c"NSNumber"), v.to_i64()), pf.mac.word(key)) }
+
+/// Draws frame `i` and hands it to the encoder; gives what went wrong.
+priv fn expose(mut e: pf.scene.Engine, i: u64, out: pf.gpu.Target, input: pf.mac.Id, adaptor: pf.mac.Id) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.scene.script.Js, Studio } {
+    let .Some(cb) = pf.gpu.Metal.command_buffer(e.gpu.queue) else { return .Some("the graphics card did not answer.") }
+    let now = pf.scene.Input { time: i.to_f32() / RATE.to_f32(), dt: 1.0 / RATE.to_f32(), recording: true }
+    e.step(now, [out.w.to_f32(), out.h.to_f32()])
+    if (try { e.encode(cb, out, now)? }) is .Err(x) { return .Some(x.msg.clone()) }
+    pf.gpu.Metal.commit(cb)
+    pf.gpu.Metal.wait(cb)
+    while !Studio.ready(input) { std.sys.Clock.sleep(std.time.millis(2)) }
+    let raw: u64 = 0
+    if Studio.pool(adaptor) is .Some(pool) { let _ = Studio.pool_take(.None, pool, mut raw) }
+    let .Some(picture) = pf.mac.from_raw(raw) else { return .Some("there was not enough memory.") }
+    let _ = Studio.lock(picture, 0)
+    Studio.read(out.t, Studio.memory(picture), Studio.row(picture), pf.gpu.Region { w: out.w, h: out.h }, 0)
+    let _ = Studio.unlock(picture, 0)
+    let ok = Studio.append(adaptor, picture, pf.mac.Time { value: i.to_i64(), scale: RATE.to_i32(), flags: 1, epoch: 0 })
+    pf.mac.Av.cf_release(picture)
+    if ok { .None } else { .Some("the encoder stopped.") }
+}
+
+/// Writes `to`: the picture of the movie at `path` without sound, over and over for about three
+/// minutes, because the system's player gets stuck when a short movie ends.
+pub fn tile(path: str, to: str, done: Done) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av, pf.mac.App, Studio } fails { Trouble } {
+    let pool = pf.mac.Objc.pool_push()
+    let r = tiled(path, to, done)
+    pf.mac.Objc.pool_pop(pool)
+    if r is .Some(why) { let _ = try { std.sys.Fs.remove(to)? }; fail Trouble { why: "Couldn't prepare the video for the lock screen: $why" } }
+}
+
+priv fn tiled(path: str, to: str, done: Done) -> Option<str> needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av, pf.mac.App, Studio } {
+    let .Some(asset) = pf.mac.Av.asset(pf.mac.class(c"AVURLAsset"), url(path), .None) else { return .Some("the file can't be read.") }
+    let tracks = pf.mac.Av.tracks(asset, pf.mac.word("vide"))
+    if pf.mac.Objc.count(tracks) == 0 { return .Some("the file has no video track.") }
+    let source = pf.mac.Objc.item(tracks, 0)
+    let reel = Studio.composition(pf.mac.class(c"AVMutableComposition"))
+    let .Some(track) = Studio.add_track(reel, pf.mac.word("vide"), 0) else { return .Some("the file has no video track.") }
+    let range = Studio.range(source)
+    let seconds = pf.mac.Av.seconds(range.length)
+    if !(seconds > 0.1) { return .Some("the video is too short.") }
+    let at = pf.mac.Time { value: 0, scale: 600, flags: 1, epoch: 0 }
+    for _ in 0..std.num.min(600, std.f64.ceil(180.0 / seconds).to_u64()) {
+        if !Studio.insert(track, range, source, at, .None) { return .Some("its frames can't be repeated.") }
+        at = Studio.plus(at, range.length)
+    }
+    Studio.set_transform(track, Studio.transform(source))
+    let why = "the export preset isn't available."
+    // Copying the frames as they are takes a second; encoding again is for formats that forbid it.
+    for preset in ["AVAssetExportPresetPassthrough", "AVAssetExportPresetHEVCHighestQuality"] {
+        let .Some(e) = Studio.export(pf.mac.class(c"AVAssetExportSession"), reel, pf.mac.word(preset)) else { continue }
+        let _ = try { std.sys.Fs.remove(to)? }
+        Studio.set_url(e, url(to))
+        Studio.set_type(e, pf.mac.word(MOVIE))
+        // The index goes first, as in Apple's own files.
+        Studio.set_index_first(e, true)
+        Studio.run(e, done.block)
+        done.wait()
+        if Studio.status(e) == 3 { return .None }
+        why = reason(e)
+    }
+    .Some(why)
+}
+
+/// Saves an early frame of the movie at `path` as a JPEG.
+pub fn still(path: str, to: str) needs { pf.mac.Objc, pf.mac.Av, Studio } fails { Trouble } {
+    let pool = pf.mac.Objc.pool_push()
+    defer pf.mac.Objc.pool_pop(pool)
+    let .Some(asset) = pf.mac.Av.asset(pf.mac.class(c"AVURLAsset"), url(path), .None) else { fail trouble("Couldn't read a frame from the video.") }
+    let g = Studio.stills(pf.mac.Objc.alloc(pf.mac.class(c"AVAssetImageGenerator")), asset)
+    defer pf.mac.Objc.release(g)
+    Studio.set_upright(g, true)
+    let .Some(image) = Studio.still(g, pf.mac.Av.time(std.f64.min(1.0, pf.mac.Av.seconds(pf.mac.Av.duration(asset)) / 2.0), 600), .None, .None) else { fail trouble("Couldn't read a frame from the video.") }
+    defer pf.mac.Av.cf_release(image)
+    let .Some(d) = Studio.picture_file(url(to), pf.mac.word("public.jpeg"), 1, .None) else { fail trouble("Couldn't save the lock screen image: the file couldn't be created.") }
+    defer pf.mac.Av.cf_release(d)
+    Studio.picture_add(d, image, .None)
+    if !Studio.picture_save(d) { fail trouble("Couldn't save the lock screen image: the image couldn't be encoded.") }
+}

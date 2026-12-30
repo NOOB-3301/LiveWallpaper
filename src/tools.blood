@@ -1,10 +1,11 @@
 /// Checks for developers: `shaders DIR..` compiles every shader through Metal, `render SCENE ASSETS
 /// OUT TIME W H` writes a frame as raw BGRA, `bench SCENE ASSETS SECONDS W H` times frames off screen, `play SCENE SECONDS
-/// FPS [W H]` shows it on the desktop, or in a layer nobody sees, and reports what that cost.
+/// FPS [W H]` shows it on the desktop, or in a layer nobody sees, and reports what that cost, `film
+/// SCENE OUT W H` makes its lock screen movie.
 namespace pf.tools
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.gpu.Metal, pf.mac.App, pf.scene.script.Js, std.tasks.PoolTasks } {
+    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.gpu.Metal, pf.mac.App, pf.scene.script.Js, pf.service.Studio, std.tasks.PoolTasks } {
         let args = std.os.args()
         match args.get(0) ?? "" {
             "shaders" => shaders(args.view_of()[1..])
@@ -12,6 +13,7 @@ pub fn main() -> u8 {
                 match try { frames(args)? } { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.msg); 1 } }
             }
             "play" if args.len() >= 4 => { play(args); 0 }
+            "film" if args.len() >= 5 => { match try { film(args)? } { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.why); 1 } } }
             "msl" if args.len() >= 4 => { match try { translated(args)? } { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.msg); 1 } } }
             _ => { std.sys.Stdio.eprintln("usage: paperflow-tools shaders DIR.. | render SCENE ASSETS OUT TIME W H | bench SCENE ASSETS SECONDS W H"); 2 }
         }
@@ -76,6 +78,18 @@ priv fn play(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, pf.mac.Objc,
     }
     desk.close()
     std.sync.Channel.release(move orders)
+}
+
+priv fn film(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.gpu.Metal, pf.scene.script.Js, pf.service.Studio } fails { pf.service.Trouble } {
+    let item = pf.core.Item { id: "test", path: args[1].clone() }
+    let (w, h) = (std.num.parse_u64(args[3]) ?? 1280, std.num.parse_u64(args[4]) ?? 720)
+    let done = pf.service.Done.new()
+    let start = std.sys.Clock.now()
+    let _ = pf.service.film(item, w, h, done) { false }?
+    let filmed = std.sys.Clock.now()
+    pf.service.tile(pf.service.film_path(item, w, h), args[2], done)?
+    pf.service.still(args[2], "${args[2]}.jpg")?
+    std.sys.Stdio.eprintln("filmed in ${(filmed - start) / 1000000} ms, tiled in ${(std.sys.Clock.now() - filmed) / 1000000} ms, valid ${pf.service.filmed(item, w, h)}")
 }
 
 /// Draws one frame and gives the seconds the GPU took.

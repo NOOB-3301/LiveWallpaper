@@ -18,6 +18,7 @@ pub shareable extern service Objc {
     fn class_named(name: std.ffi.CStr) -> Option<Id> = "objc_getClass"
     fn retain(o: Id) -> Id = "objc_retain"
     fn release(o: Id) = "objc_release"
+    fn later(o: Id) -> Id = "objc_autorelease"
     fn pool_push() -> u64 = "objc_autoreleasePoolPush"
     fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
     @objc("new") fn make(class: Id) -> Id;
@@ -52,6 +53,9 @@ pub fn string(s: str) -> Id needs { Objc } {
     let .Some(o) = Objc.init_text(Objc.alloc(cls), std.bytes.of_str(s), 4) else { return Objc.make(cls) }
     o
 }
+
+/// An `NSString` that lives until the surrounding pool ends.
+pub fn word(s: str) -> Id needs { Objc } { Objc.later(string(s)) }
 
 /// The text of an `NSString`.
 pub fn text(s: Id) -> str needs { Objc } {
