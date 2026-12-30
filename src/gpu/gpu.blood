@@ -5,8 +5,6 @@ namespace pf.gpu
 pub const VERTEX_SLOT: u64 = 16
 /// Position xyz, texcoord uv.
 pub const VERTEX_STRIDE: u64 = 20
-/// Position xy, texcoord uv, straight colour rgba.
-pub const PARTICLE_STRIDE: u64 = 32
 /// Colour math happens in gamma space, like the original engine, so nothing is tagged sRGB.
 pub const TARGET: u64 = BGRA8
 
@@ -15,7 +13,7 @@ pub enum Blend { Normal, Translucent, Additive, Disabled }
 
 /// The renderer's own fragment programs.
 @derive(Copy, Eq)
-pub enum Own { Composite, Blur, Bright, Particle, Refract }
+pub enum Own { Composite, Blur, Bright, Particle, Refract, Puppet }
 
 @derive(Copy, Eq, Hash)
 priv struct Key { own: u8, blend: u8, samples: u8 }
@@ -126,16 +124,14 @@ priv fn pipeline(device: pf.mac.Id, vs: pf.mac.Id, fs: pf.mac.Id, attrs: Vec<Att
     p
 }
 
-/// The pipeline of a translated scene shader; the caller owns it.
-pub fn Gpu.program(g: Gpu, m: pf.scene.shader.Msl, blend: Blend, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
-    let lib = library(g.device, m.text)?
-    defer pf.mac.Objc.release(lib)
+/// The pipeline of a translated scene shader from its compiled library; the caller owns it.
+pub fn Gpu.program(g: Gpu, lib: pf.mac.Id, attributes: Vec<pf.scene.shader.Varying>, blend: Blend, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
     let vs = function(lib, "lw_vs")?
     defer pf.mac.Objc.release(vs)
     let fs = function(lib, "lw_fs")?
     defer pf.mac.Objc.release(fs)
     // Positions read xyz, everything else uv; Metal fills a longer input with 0, 0, 0, 1.
-    let attrs = [if a.name.starts_with("a_Position") { Attr { n: 3, offset: 0 } } else if a.ty.k is .Uint { Attr { n: a.ty.n, offset: 0, whole: true } } else { Attr { n: 2, offset: 12 } } for a in m.attributes]
+    let attrs = [if a.name.starts_with("a_Position") { Attr { n: 3, offset: 0 } } else if a.ty.k is .Uint { Attr { n: a.ty.n, offset: 0, whole: true } } else { Attr { n: 2, offset: 12 } } for a in attributes]
     pipeline(g.device, vs, fs, attrs, VERTEX_STRIDE, blend, samples)?
 }
 
@@ -147,6 +143,7 @@ pub fn Gpu.own(mut g: Gpu, own: Own, blend: Blend, samples: u64) -> pf.mac.Id ne
         .Bright => (2, "blur::lw_blur_vs", "blur::lw_bright_fs")
         .Particle => (3, "particle::lw_particle_vs", "particle::lw_particle_fs")
         .Refract => (4, "particle::lw_particle_vs", "particle::lw_particle_refract_fs")
+        .Puppet => (5, "particle::lw_puppet_vs", "particle::lw_particle_fs")
     }
     let key = Key { own: kind, blend: match blend { .Normal | .Disabled => 0, .Translucent => 1, .Additive => 2 }, samples: samples.to_u8() }
     if g.pipes.lookup(key) is .Some(p) { return p }
@@ -155,7 +152,8 @@ pub fn Gpu.own(mut g: Gpu, own: Own, blend: Blend, samples: u64) -> pf.mac.Id ne
     let f = function(g.lib, fs)?
     defer pf.mac.Objc.release(f)
     let p = if kind >= 3 {
-        pipeline(g.device, v, f, [Attr { n: 2, offset: 0 }, Attr { n: 2, offset: 8 }, Attr { n: 4, offset: 16 }], PARTICLE_STRIDE, blend, samples)?
+        // These read their vertices from a plain buffer.
+        pipeline(g.device, v, f, [], 0, blend, samples)?
     } else {
         pipeline(g.device, v, f, [Attr { n: 3, offset: 0 }, Attr { n: 2, offset: 12 }], VERTEX_STRIDE, blend, samples)?
     }
@@ -284,16 +282,24 @@ pub fn begin(cb: pf.mac.Id, target: pf.mac.Id, msaa: Option<pf.mac.Id>, clear: O
     e
 }
 
-/// Small per-draw data travels with the command; Metal takes at most 4 KB that way.
-pub fn Gpu.uniforms(g: Gpu, enc: pf.mac.Id, vertex: bool, data: [u8]) needs { Metal, pf.mac.Objc } {
-    if data.len() == 0 { return }
-    if data.len() <= 4096 {
-        if vertex { Metal.vertex_bytes(enc, data, 0) } else { Metal.fragment_bytes(enc, data, 0) }
-        return
-    }
-    if Metal.new_buffer(g.device, data, 0) is .Some(b) {
-        if vertex { Metal.vertex_buffer(enc, b, 0, 0) } else { Metal.fragment_buffer(enc, b, 0, 0) }
-        // The command buffer holds on to it from here.
-        pf.mac.Objc.release(b)
-    }
+/// Per-draw data travels with the command up to the 4 KB Metal allows, else in a buffer.
+pub fn Gpu.words(g: Gpu, enc: pf.mac.Id, vertex: bool, data: [u32], slot: u64) needs { Metal, pf.mac.Objc } {
+    let bytes = data.len() * 4
+    if bytes == 0 { return }
+    if bytes <= 4096 { if vertex { Metal.vertex_words(enc, data, bytes, slot) } else { Metal.fragment_words(enc, data, bytes, slot) }; return }
+    g.attach(enc, vertex, Metal.new_words(g.device, data, bytes, 0), slot)
+}
+
+pub fn Gpu.floats(g: Gpu, enc: pf.mac.Id, vertex: bool, data: [f32], slot: u64) needs { Metal, pf.mac.Objc } {
+    let bytes = data.len() * 4
+    if bytes == 0 { return }
+    if bytes <= 4096 { if vertex { Metal.vertex_floats(enc, data, bytes, slot) } else { Metal.fragment_floats(enc, data, bytes, slot) }; return }
+    g.attach(enc, vertex, Metal.new_floats(g.device, data, bytes, 0), slot)
+}
+
+priv fn Gpu.attach(g: Gpu, enc: pf.mac.Id, vertex: bool, b: Option<pf.mac.Id>, slot: u64) needs { Metal, pf.mac.Objc } {
+    let .Some(b) = b else { return }
+    if vertex { Metal.vertex_buffer(enc, b, 0, slot) } else { Metal.fragment_buffer(enc, b, 0, slot) }
+    // The command buffer holds on to it from here.
+    pf.mac.Objc.release(b)
 }

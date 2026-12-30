@@ -1,0 +1,319 @@
+/// Puppet models (`.mdl`): a mesh, a skeleton and the animations that move it. All numbers are
+/// little-endian. Chunks carry a kind and a version (`MDLV` mesh, `MDLS` skeleton, `MDAT`
+/// attachments, `MDLA` animations); every version seen shares the layout read here.
+namespace pf.scene.puppet
+
+/// Words per vertex as the skinning shader reads them: position xyz, uv, four u16 bones, four weights.
+pub const VERTEX_WORDS: u64 = 11
+
+/// A bone's local bind transform; `parent` is an earlier bone, or itself for a root.
+@derive(Copy)
+pub struct Bone { parent: u64, local: pf.scene.mat.M4 }
+
+/// A named point that rides on a bone; scene layers hang from it.
+pub struct Attachment { name: str, bone: u64, matrix: pf.scene.mat.M4 }
+
+@derive(Copy, Eq)
+pub enum Play { Loop, Mirror, Once }
+
+/// One track per bone, each with the same frame rate.
+pub struct Animation { id: i64, play: Play, fps: f32, frames: f32, tracks: Vec<Vec<pf.scene.mat.Trs>> }
+
+pub struct Puppet {
+    vertices: Vec<u32> = []
+    /// Triangle list, u16 each.
+    indices: Vec<u8> = []
+    bones: Vec<Bone> = []
+    /// Undoes each bone's bind pose.
+    inverse: Vec<pf.scene.mat.M4> = []
+    bind: Vec<pf.scene.mat.Trs> = []
+    attachments: Vec<Attachment> = []
+    animations: Vec<Animation> = []
+    /// Extent of the bind pose, y up, `[x0, y0, x1, y1]`, with room for motion.
+    bounds: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+/// An animation layer that is on.
+@derive(Copy)
+pub struct Playing { index: u64, rate: f32, blend: f32, additive: bool }
+
+priv fn has(flags: u32, bit: u32) -> bool { (flags & bit) != 0 }
+priv fn bad(msg: str) -> pf.scene.Error { pf.scene.Error { msg: "puppet: $msg" } }
+
+// The vertex flags say which attributes a vertex stores, in this order: position, normal, tangent,
+// bones, weights, uv. A position of bit 16 has a fourth float.
+const POSITION: u32 = 1
+const NORMAL: u32 = 2
+const TANGENT: u32 = 4
+const UV: u32 = 8
+const POSITION4: u32 = 0x10000
+const BONES: u32 = 0x800000
+const WEIGHTS: u32 = 0x1000000
+
+pub fn parse(d: [u8]) -> Puppet fails { pf.scene.Error } {
+    let p = Puppet {}
+    let r = pf.scene.Reader {}
+    if !chunk_at(d, 0, "MDLV") { fail bad("not a mesh") }
+    let _ = r.bytes(d, 8 + 12)?
+    if r.bytes(d, 1)?[0] != 0 { fail bad("mesh header is not understood") }
+    let _ = name(d, mut r)?
+    let _ = r.bytes(d, 28)?
+    let flags = r.u32(d)?
+    let skin = flags & (BONES | WEIGHTS)
+    if (flags & ~(POSITION | NORMAL | TANGENT | UV | POSITION4 | BONES | WEIGHTS)) != 0 || (flags & (POSITION | POSITION4)) == 0 || (skin != 0 && skin != (BONES | WEIGHTS)) { fail bad("vertex attributes $flags are not understood") }
+    let stride: u64 = (if has(flags, POSITION4) { 16 } else { 12 }) + (if has(flags, NORMAL) { 12 } else { 0 }) + (if has(flags, TANGENT) { 16 } else { 0 }) + (if has(flags, UV) { 8 } else { 0 }) + (if skin != 0 { 32 } else { 0 })
+    let size = r.u32(d)?.to_u64()
+    if size % stride != 0 { fail bad("vertex data has a partial vertex") }
+    let raw = r.bytes(d, size)?
+    let count = size / stride
+    let most: u32 = 0
+    let v = pf.scene.Reader {}
+    let box: [f32; 4] = [std.f32.MAX, std.f32.MAX, -std.f32.MAX, -std.f32.MAX]
+    for _i in 0..count {
+        let pos = v.pos
+        let x = finite(raw, mut v)?
+        let y = finite(raw, mut v)?
+        let z = finite(raw, mut v)?
+        v.pos = pos + stride - (if has(flags, UV) { 8 } else { 0 }) - (if skin != 0 { 32 } else { 0 })
+        let bone: [u32; 4] = [0, 0, 0, 0]
+        let weight: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+        if skin != 0 {
+            for k in 0u64..4 { bone[k] = v.u32(raw)?; most = std.num.max(most, bone[k]) }
+            for k in 0u64..4 { weight[k] = finite(raw, mut v)?; if weight[k] < 0.0 { fail bad("negative bone weight") } }
+        }
+        let uv: [f32; 2] = [0.0, 0.0]
+        if has(flags, UV) { uv = [finite(raw, mut v)?, finite(raw, mut v)?] }
+        for f in [x, y, z, uv[0], uv[1]] { p.vertices.push(f.to_bits()) }
+        if most > 0xffff { fail bad("bone index is out of range") }
+        p.vertices.push(bone[0] | bone[1] << 16)
+        p.vertices.push(bone[2] | bone[3] << 16)
+        for f in weight { p.vertices.push(f.to_bits()) }
+        box = [std.f32.min(box[0], x), std.f32.min(box[1], y), std.f32.max(box[2], x), std.f32.max(box[3], y)]
+    }
+    if count > 0 {
+        // Animations swing pieces past the bind pose; a tenth of the extent covers usual motion.
+        let (w, h) = ((box[2] - box[0]) * 0.1, (box[3] - box[1]) * 0.1)
+        p.bounds = [box[0] - w, box[1] - h, box[2] + w, box[3] + h]
+    }
+    let bytes = r.bytes(d, r.u32(d)?.to_u64())?
+    if bytes.len() % 2 != 0 { fail bad("index data has a partial index") }
+    for i in 0..bytes.len() / 2 { if bytes[i * 2].to_u64() + bytes[i * 2 + 1].to_u64() * 256 >= count { fail bad("an index points past the vertices") } }
+    p.indices = bytes.to_vec()
+    if skin == 0 {
+        p.bones.push(Bone { parent: 0, local: pf.scene.mat.IDENTITY })
+        p.finish()
+        return p
+    }
+    let at = r.pos
+    while at < d.len() && !chunk_at(d, at, "MDLS") { at += 1 }
+    if at >= d.len() { fail bad("no skeleton after the mesh") }
+    r.pos = at
+    let next = chunk(d, mut r)?
+    let bones = r.u32(d)?.to_u64()
+    if bones > 4096 { fail bad("too many bones") }
+    if most >= bones { fail bad("a vertex follows a bone that does not exist") }
+    let _ = r.bytes(d, 1)?
+    for i in 0..bones {
+        let _ = r.u32(d)?
+        let parent = r.u32(d)?
+        if parent != std.u32.MAX && parent >= i { fail bad("bone $i has a later parent") }
+        if r.u32(d)? != 64 { fail bad("bone $i has an unknown matrix size") }
+        p.bones.push(Bone { parent: if parent == std.u32.MAX { i } else { parent.to_u64() }, local: matrix(d, mut r)? })
+        // Editor notes, or nothing; a NUL ends them and another follows.
+        let _ = name(d, mut r)?
+        if r.bytes(d, 1)?[0] != 0 { fail bad("bone $i is followed by unknown data") }
+    }
+    if chunk_at(d, next, "MDAT") {
+        r.pos = next
+        next = chunk(d, mut r)?
+        for _i in 0..word(d, mut r)? {
+            let bone = word(d, mut r)?
+            let label = name(d, mut r)?
+            p.attachments.push(Attachment { name: label, bone, matrix: matrix(d, mut r)? })
+        }
+    }
+    if chunk_at(d, next, "MDLA") {
+        r.pos = next
+        let end = chunk(d, mut r)?
+        let animations = r.u32(d)?.to_u64()
+        if animations > 4096 { fail bad("too many animations") }
+        let _ = r.bytes(d, 8)?
+        let from = r.pos
+        for i in 0..animations {
+            // What lies between two records differs between files, so the next one is the first
+            // place where a whole record reads.
+            loop {
+                if from >= end { fail bad("animation $i was not found") }
+                match move try { animation(d, from, bones)? } {
+                    .Ok(found) => { let (a, after) = found; from = after; p.animations.push(move a); break }
+                    .Err(e) => { if i == 0 { fail e }; from += 1 }
+                }
+            }
+        }
+    }
+    p.finish()
+    p
+}
+
+/// What every frame needs and never changes.
+priv fn Puppet.finish(mut p: Puppet) {
+    let world: Vec<pf.scene.mat.M4> = []
+    for i in 0..p.bones.len() {
+        let b = p.bones[i]
+        world.push(if b.parent == i { b.local } else { pf.scene.mat.mul(b.local, world[b.parent]) })
+        p.inverse.push(pf.scene.mat.invert(world[i]))
+        p.bind.push(pf.scene.mat.decompose(b.local))
+    }
+}
+
+/// One record: id, zero, then name, play mode, frame rate, length and a track per bone. `at` is
+/// where the name starts. The header is checked tightly so that a wrong place fails at once.
+priv fn animation(d: [u8], at: u64, bones: u64) -> (Animation, u64) fails { pf.scene.Error } {
+    let r = pf.scene.Reader { pos: at - 8 }
+    let id = r.u32(d)?.to_i64()
+    if r.u32(d)? != 0 || at >= d.len() || d[at] < 32 { fail bad("no animation here") }
+    let _ = name(d, mut r)?
+    let play: Play = match name(d, mut r)? { "loop" => .Loop, "mirror" => .Mirror, "single" => .Once, _ => { fail bad("unknown play mode") } }
+    let fps = finite(d, mut r)?
+    if fps <= 0.0 || fps > 1000.0 { fail bad("unlikely frame rate") }
+    let frames = r.u32(d)?.to_f32()
+    if r.u32(d)? != 0 || r.u32(d)?.to_u64() != bones || r.u32(d)? != 0 { fail bad("no track per bone") }
+    let tracks: Vec<Vec<pf.scene.mat.Trs>> = []
+    for _i in 0..bones {
+        let size = r.u32(d)?.to_u64()
+        if size == 0 || size % 36 != 0 || size > d.len() { fail bad("unlikely track size") }
+        let keys: Vec<pf.scene.mat.Trs> = Vec.with_capacity(size / 36)
+        for _k in 0..size / 36 {
+            let f: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for j in 0u64..9 { f[j] = finite(d, mut r)? }
+            keys.push(pf.scene.mat.Trs { t: [f[0], f[1], f[2]], r: [f[3], f[4], f[5]], s: [f[6], f[7], f[8]] })
+        }
+        if r.u32(d)? != 0 { fail bad("track is followed by unknown data") }
+        tracks.push(move keys)
+    }
+    (Animation { id, play, fps, frames, tracks }, r.pos)
+}
+
+priv fn chunk_at(d: [u8], at: u64, kind: str) -> bool {
+    if at + 8 > d.len() { return false }
+    for i in 0u64..4 { if d[at + i] != kind.byte(i) || d[at + 4 + i] < '0' || d[at + 4 + i] > '9' { return false } }
+    true
+}
+
+/// Reads a chunk's tag and where the next chunk starts.
+priv fn chunk(d: [u8], mut r: pf.scene.Reader) -> u64 fails { pf.scene.Error } {
+    let from = r.pos
+    let _ = r.bytes(d, 9)?
+    let next = r.u32(d)?.to_u64()
+    if next <= from || next > d.len() { fail bad("a chunk ends outside the file") }
+    next
+}
+
+priv fn name(d: [u8], mut r: pf.scene.Reader) -> str fails { pf.scene.Error } {
+    let from = r.pos
+    let i = from
+    while i < d.len() && d[i] != 0 && i - from < 4096 { i += 1 }
+    if i >= d.len() || d[i] != 0 { fail bad("unterminated text") }
+    r.pos = i + 1
+    std.text.from_utf8_lossy(d[from..i])
+}
+
+priv fn word(d: [u8], mut r: pf.scene.Reader) -> u64 fails { pf.scene.Error } {
+    let b = r.bytes(d, 2)?
+    b[0].to_u64() + b[1].to_u64() * 256
+}
+
+priv fn finite(d: [u8], mut r: pf.scene.Reader) -> f32 fails { pf.scene.Error } {
+    let x = r.f32(d)?
+    if x.is_nan() || std.f32.abs(x) > std.f32.MAX { fail bad("a number is not finite") }
+    x
+}
+
+priv fn matrix(d: [u8], mut r: pf.scene.Reader) -> pf.scene.mat.M4 fails { pf.scene.Error } {
+    let m = pf.scene.mat.IDENTITY
+    for i in 0u64..16 { m.m[i] = finite(d, mut r)? }
+    m
+}
+
+/// Where an animation of this length is after `t` seconds.
+pub fn play_time(play: Play, t: f32, length: f32) -> f32 {
+    if length <= 0.0 { return 0.0 }
+    match play {
+        .Once => std.f32.clamp(t, 0.0, length)
+        .Loop => t - std.f32.floor(t / length) * length
+        .Mirror => {
+            let x = t - std.f32.floor(t / (2.0 * length)) * 2.0 * length
+            if x > length { 2.0 * length - x } else { x }
+        }
+    }
+}
+
+priv fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+
+priv fn sample(keys: Vec<pf.scene.mat.Trs>, frame: f32) -> pf.scene.mat.Trs {
+    let last = keys.len() - 1
+    if !(frame > 0.0) { return keys[0] }
+    let i = std.f32.floor(frame).to_u64()
+    if i >= last { return keys[last] }
+    let t = frame - i.to_f32()
+    let (a, b) = (keys[i], keys[i + 1])
+    pf.scene.mat.Trs { t: mix(a.t, b.t, t), r: mix(a.r, b.r, t), s: mix(a.s, b.s, t) }
+}
+
+/// World matrix of every bone at `time`: the layers combine in order, additive ones as what they
+/// add to the bind pose.
+pub fn Puppet.pose(p: Puppet, playing: Vec<Playing>, time: f32) -> Vec<pf.scene.mat.M4> {
+    let frames = [play_time(p.animations[l.index].play, time * l.rate, p.animations[l.index].frames / p.animations[l.index].fps) * p.animations[l.index].fps for l in playing]
+    let world: Vec<pf.scene.mat.M4> = Vec.with_capacity(p.bones.len())
+    for i in 0..p.bones.len() {
+        let base = p.bind[i]
+        let x = base
+        let replaced = false
+        for j in 0..playing.len() {
+            let l = playing[j]
+            let s = sample(p.animations[l.index].tracks[i], frames[j])
+            if l.additive {
+                for k in 0u64..3 {
+                    x.t[k] = x.t[k] + (s.t[k] - base.t[k]) * l.blend
+                    x.r[k] = x.r[k] + (s.r[k] - base.r[k]) * l.blend
+                    x.s[k] = x.s[k] * std.f32.pow(std.f32.max(s.s[k] / std.f32.max(std.f32.abs(base.s[k]), 0.000001), 0.000001), l.blend)
+                }
+            } else if !replaced { x = s; replaced = true }
+        }
+        let local = if playing.is_empty() { p.bones[i].local } else { pf.scene.mat.from_trs(x.t, x.r, x.s) }
+        let parent = p.bones[i].parent
+        world.push(if parent == i { local } else { pf.scene.mat.mul(local, world[parent]) })
+    }
+    world
+}
+
+/// Matrix of a named attachment for this pose, mirrored into the y-down space layers live in.
+pub fn Puppet.attachment(p: Puppet, name: str, pose: Vec<pf.scene.mat.M4>) -> Option<pf.scene.mat.M4> {
+    let i = p.attachments.find_index({ a => a.name == name })?
+    let a = p.attachments[i].bone
+    let m = pf.scene.mat.mul(p.attachments[i].matrix, if a < pose.len() { pose[a] } else { pf.scene.mat.IDENTITY })
+    m.m[1] = -m.m[1]; m.m[4] = -m.m[4]; m.m[13] = -m.m[13]
+    .Some(m)
+}
+
+test "play modes hold, wrap and mirror" {
+    assert play_time(.Mirror, 1.5, 2.0) == 1.5 && play_time(.Mirror, 2.5, 2.0) == 1.5 && play_time(.Mirror, 4.5, 2.0) == 0.5
+    assert play_time(.Loop, 2.5, 2.0) == 0.5
+    assert play_time(.Once, 9.0, 2.0) == 2.0
+}
+
+test "a mesh without a skeleton follows one still bone" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MDLV0023"); b.push_u32_le(9); b.push_u32_le(1); b.push_u32_le(1)
+    b.push_byte(0); b.push_str("m.json"); b.push_byte(0)
+    for _i in 0u64..7 { b.push_u32_le(0) }
+    b.push_u32_le(15); b.push_u32_le(48 * 3)
+    for v in 0u64..3 { for k in 0u64..12 { b.push_u32_le((if k == 0 { v.to_f32() } else { 0.5 }).to_bits()) } }
+    b.push_u32_le(6)
+    for x in [0u8, 0, 1, 0, 2, 0] { b.push_byte(x) }
+    let p = parse(b.view_of())?
+    assert p.vertices.len() == 3 * VERTEX_WORDS && p.indices.len() == 6 && p.bones.len() == 1
+    assert p.pose([], 1.0)[0].m == pf.scene.mat.IDENTITY.m
+    assert std.f32.from_bits(p.vertices[VERTEX_WORDS]) == 1.0
+    assert (try { parse(b.view_of()[0..b.len() - 1])? }) is .Err(_)
+}

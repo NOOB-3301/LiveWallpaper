@@ -45,14 +45,34 @@ fragment float4 lw_bright_fs(VOut i [[stage_in]], constant U& u [[buffer(0)]],
 }
 }
 namespace particle {
-struct VIn { float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 col [[attribute(2)]]; };
 struct VOut { float4 pos [[position]]; float2 uv; float4 col; };
 struct U { float4x4 mvp; };
-vertex VOut lw_particle_vs(VIn v [[stage_in]], constant U& u [[buffer(0)]]) {
+// One sprite: centre, half its x axis, and its texture area as a corner and two edges.
+struct P { packed_float2 at, axis, uv, ux, uy; packed_float4 col; };
+vertex VOut lw_particle_vs(uint v [[vertex_id]], uint i [[instance_id]], constant U& u [[buffer(0)]],
+                           const device P* p [[buffer(16)]]) {
+    P x = p[i];
+    float2 c = float2(v & 1, v >> 1), d = c * 2.0 - 1.0, a = x.axis;
     VOut o;
-    o.pos = u.mvp * float4(v.pos, 0.0, 1.0);
-    o.uv = v.uv;
-    o.col = v.col;
+    o.pos = u.mvp * float4(float2(x.at) + a * d.x + float2(-a.y, a.x) * d.y, 0.0, 1.0);
+    o.uv = float2(x.uv) + float2(x.ux) * c.x + float2(x.uy) * c.y;
+    o.col = x.col;
+    return o;
+}
+// Puppets are skinned here: a vertex follows up to four bones.
+struct Skin { packed_float3 at; packed_float2 uv; packed_ushort4 bone; packed_float4 weight; };
+struct SkinU { float4x4 mvp; float4 col; };
+vertex VOut lw_puppet_vs(uint v [[vertex_id]], constant SkinU& u [[buffer(0)]],
+                         const device float4x4* bones [[buffer(1)]], const device Skin* p [[buffer(16)]]) {
+    Skin x = p[v];
+    float3 at = float3(0.0);
+    for (int k = 0; k < 4; ++k) {
+        if (x.weight[k] > 0.0) at += (bones[x.bone[k]] * float4(float3(x.at), 1.0)).xyz * x.weight[k];
+    }
+    VOut o;
+    o.pos = u.mvp * float4(at.xy, 0.0, 1.0);
+    o.uv = x.uv;
+    o.col = u.col;
     return o;
 }
 fragment float4 lw_particle_fs(VOut i [[stage_in]], texture2d<float> t [[texture(0)]],

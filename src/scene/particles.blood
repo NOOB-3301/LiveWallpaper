@@ -1,0 +1,619 @@
+/// Particle systems, stepped at a fixed 60 Hz so that a time always gives the same picture.
+/// Space is the system's own, y up. Vectors are `simd<f32, 4>` with a zero last lane.
+namespace pf.scene.particles
+
+const STEP: f64 = 0.016666666666666666
+const TAU: f32 = 6.2831855
+const EPS: f32 = 0.000001
+const MOST: u64 = 100_000
+/// Floats per sprite as the particle shader reads them: centre, half axis, uv corner, uv edges, colour.
+pub const SPRITE: u64 = 14
+
+@derive(Copy)
+priv struct Range { lo: f32, hi: f32 }
+
+/// An inclusive value window that may be off.
+@derive(Copy)
+priv struct Fade { from_: f32, to: f32, on: bool }
+
+@derive(Copy)
+priv struct Emitter {
+    box: bool, rate: f32, origin: simd<f32, 4>, directions: simd<f32, 4>, near: simd<f32, 4>, far: simd<f32, 4>
+    speed: Range, random_speed: bool, instant: bool, delay: f32, duration: f32
+    periodic: bool, rest: f32, burst: f32, per_period: u64, cone: f32, sign: f32, point: u64
+}
+
+@derive(Copy)
+priv enum Init {
+    Lifetime(Range)
+    Size { r: Range, exponent: f32 }
+    Alpha { r: Range, exponent: f32 }
+    Color { lo: simd<f32, 4>, hi: simd<f32, 4> }
+    Hsv { h: Range, s: Range, v: Range }
+    Velocity { lo: simd<f32, 4>, hi: simd<f32, 4> }
+    Rotation { lo: simd<f32, 4>, hi: simd<f32, 4> }
+    Spin { lo: simd<f32, 4>, hi: simd<f32, 4> }
+    Turbulent { scale: f32, speed: Range, phase: Range, offset: f32, time: f32 }
+    Sequence { count: f32 }
+    Offset(f32)
+    Remap { point: u64, range: f32, how: u8 }
+}
+
+@derive(Copy)
+priv enum Op {
+    Movement { accel: simd<f32, 4>, drag: f32 }
+    Angular { force: simd<f32, 4>, drag: f32 }
+    AlphaFade { fade_in: f32, fade_out: f32 }
+    /// `what`: 0 alpha, 1 size. From `a` to `b` over the window.
+    Change { what: u8, a: f32, b: f32, start: f32, end: f32 }
+    Color { own: bool, a: simd<f32, 4>, b: simd<f32, 4>, start: f32, end: f32 }
+    Oscillate { what: u8, key: u64, freq: Range, phase: Range, scale: Range, fade_in: Fade, fade_out: Fade }
+    Turbulence { key: u64, scale: f32, time: f32, phase: Range, mask: simd<f32, 4>, speed: Range, fade_in: Fade, fade_out: Fade }
+    Vortex { axis: simd<f32, 4>, point: u64, origin: simd<f32, 4>, near: f32, far: f32, a: f32, b: f32, ring: f32, width: f32, pull: f32, fade_in: Fade, fade_out: Fade }
+    Attract { point: u64, origin: simd<f32, 4>, reach: f32, strength: f32 }
+    Boids { reach: f32, cohesion: f32, alignment: f32, separation: f32 }
+    Cap(f32)
+    Between(u64)
+    Toward { point: u64, strength: f32 }
+    Slow { point: u64, near: f32, far: f32, least: f32 }
+    Remap { input: u8, key: u64, point: u64, scale: f32, shape: u8, invert: bool, lo: simd<f32, 4>, hi: simd<f32, 4>, out: u8 }
+}
+
+@derive(Copy)
+priv struct Point { offset: simd<f32, 4>, pointer: bool }
+
+@derive(Copy, Eq)
+priv enum Sheet { First, Random, Sequence }
+
+/// A system file, reduced to what is simulated and drawn.
+pub struct System {
+    material: str
+    priv most: u64
+    priv start: f32
+    priv sheet: Sheet
+    priv speed: f32
+    priv emitters: Vec<Emitter> = []
+    priv inits: Vec<Init> = []
+    priv ops: Vec<Op> = []
+    priv points: Vec<Point> = []
+    priv boids: bool = false
+}
+
+priv fn v3(x: f32, y: f32, z: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, y, z, 0.0]) }
+priv fn all(x: f32) -> simd<f32, 4> { v3(x, x, x) }
+priv fn times(v: simd<f32, 4>, x: f32) -> simd<f32, 4> { v * std.simd.f32x4.splat(x) }
+priv fn dot(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 { std.simd.f32x4.reduce_add(a * b) }
+priv fn length(v: simd<f32, 4>) -> f32 { std.f32.sqrt(dot(v, v)) }
+priv fn unit(v: simd<f32, 4>) -> simd<f32, 4> { let n = length(v); if n > EPS { times(v, 1.0 / n) } else { all(0.0) } }
+priv fn cross(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    let (p, q) = (std.simd.f32x4.to_array(a), std.simd.f32x4.to_array(b))
+    v3(p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0])
+}
+priv fn unit01(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+priv fn wrap1(x: f32) -> f32 { x - std.f32.floor(x) }
+
+// Reading. A missing key and a value of the wrong type both give the fallback.
+
+priv fn some(v: std.json.Value, key: str) -> Option<f32> {
+    match v.get_view(key) {
+        .Some(.Number(_)) | .Some(.Bool(_)) | .Some(.Str(_)) => { let f = pf.scene.json.floats(pf.scene.json.at(v, key)); if f.is_empty() { .None } else { .Some(f[0]) } }
+        _ => .None
+    }
+}
+priv fn num(v: std.json.Value, key: str, d: f32) -> f32 { some(v, key) ?? d }
+priv fn some3(v: std.json.Value, key: str) -> Option<simd<f32, 4>> {
+    let x = pf.scene.json.at(v, key)
+    if x.is_object() { return .None }
+    let f = pf.scene.json.floats(x)
+    if f.is_empty() { return .None }
+    .Some(v3(f[0], if f.len() > 1 { f[1] } else { f[0] }, if f.len() > 2 { f[2] } else { f[0] }))
+}
+priv fn vec(v: std.json.Value, key: str, d: simd<f32, 4>) -> simd<f32, 4> { some3(v, key) ?? d }
+priv fn index(v: std.json.Value, key: str) -> u64 {
+    match some(v, key) { .Some(x) => if x >= 0.0 { std.f32.round(x).to_u64() } else { std.u64.MAX }, .None => std.u64.MAX }
+}
+/// Colours come as 0..1 or 0..255.
+priv fn rgb(v: simd<f32, 4>) -> simd<f32, 4> { if std.simd.f32x4.reduce_max(v) > 1.0 { times(v, 1.0 / 255.0) } else { v } }
+priv fn sorted(a: f32, b: f32) -> Range { if a <= b { Range { lo: a, hi: b } } else { Range { lo: b, hi: a } } }
+priv fn span(v: std.json.Value, lo: str, hi: str, a: f32, b: f32) -> Range { sorted(num(v, lo, a), num(v, hi, b)) }
+/// The upper end falls back to the lower one.
+priv fn span_of(v: std.json.Value, lo: str, hi: str, a: f32) -> Range { let x = num(v, lo, a); sorted(x, num(v, hi, x)) }
+priv fn min_max(v: std.json.Value, d: f32) -> Range {
+    let lo = match some3(v, "min") { .Some(x) => x.lane(0), .None => d }
+    sorted(lo, match some3(v, "max") { .Some(x) => x.lane(0), .None => lo })
+}
+priv fn fade(v: std.json.Value, a: str, b: str) -> Fade {
+    match some(v, a) { .Some(x) => { match some(v, b) { .Some(y) => Fade { from_: x, to: y, on: true }, .None => Fade { from_: 0.0, to: 0.0, on: false } } }, .None => Fade { from_: 0.0, to: 0.0, on: false } }
+}
+
+pub fn System.read(o: std.json.Value) -> System {
+    let mode = pf.scene.json.text(o, "animationmode", "")
+    let s = System {
+        material: pf.scene.json.text(o, "material", ""), most: std.f32.round(std.f32.max(num(o, "maxcount", 0.0), 0.0)).to_u64()
+        start: std.f32.max(num(o, "starttime", 0.0), 0.0), speed: num(o, "sequencemultiplier", 1.0)
+        sheet: match mode { "randomframe" => .Random, "sequence" => .Sequence, _ => .First }
+    }
+    for e in objects(o, "emitter") {
+        let periodic = false
+        for k in ["minperiodicdelay", "maxperiodicdelay", "minperiodicduration", "maxperiodicduration"] { if some(e, k) is .Some(_) { periodic = true } }
+        let rest = span_of(e, "minperiodicdelay", "maxperiodicdelay", 0.0).hi
+        let burst = span_of(e, "minperiodicduration", "maxperiodicduration", 0.0).hi
+        let speed = match some(e, "speedmin") { .Some(a) => Range { lo: a, hi: num(e, "speedmax", a) }, .None => { let b = num(e, "speedmax", 0.0); Range { lo: b, hi: b } } }
+        s.emitters.push(Emitter {
+            box: pf.scene.json.text(e, "name", "") == "boxrandom", rate: std.f32.max(num(e, "rate", 0.0), 0.0), origin: vec(e, "origin", all(0.0)), directions: vec(e, "directions", all(1.0))
+            near: vec(e, "distancemin", all(0.0)), far: vec(e, "distancemax", all(0.0)), speed
+            random_speed: some(e, "speedmin") is .Some(_) && some(e, "speedmax") is .Some(_), instant: pf.scene.json.truthy(pf.scene.json.at(e, "instantaneous"))
+            delay: num(e, "delay", 0.0), duration: num(e, "duration", std.f32.MAX), periodic, rest, burst
+            per_period: match some(e, "maxtoemitperperiod") { .Some(x) => std.f32.max(x, 0.0).to_u64(), .None => std.u64.MAX }
+            // Without the key an emitter follows control point 0; that is how a cursor trail works.
+            cone: num(e, "cone", 0.0), sign: num(e, "sign", 1.0), point: std.num.min(index(e, "controlpoint"), std.u64.MAX - 1)
+        })
+        if some(e, "controlpoint") is .None { let last = s.emitters.len() - 1; s.emitters[last].point = 0 }
+    }
+    for i in objects(o, "initializer") { if init(i) is .Some(x) { s.inits.push(x) } }
+    for p in objects(o, "operator") { if operator(p) is .Some(x) { if x is .Boids { .. } { s.boids = true }; s.ops.push(x) } }
+    for c in objects(o, "controlpoint") {
+        s.points.push(Point { offset: vec(c, "offset", all(0.0)), pointer: pf.scene.json.truthy(pf.scene.json.at(c, "locktopointer")) || num(c, "flags", 0.0).to_u64() % 2 == 1 })
+    }
+    s
+}
+
+priv fn objects(o: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match pf.scene.json.at(o, key) { .List(items) => [x.clone() for x in items.view_of()], .Object { keys, values } => [std.json.Value.Object { keys: keys.clone(), values: values.clone() }], _ => [] }
+}
+
+priv fn init(o: std.json.Value) -> Option<Init> {
+    let zero = all(0.0)
+    let lo = vec(o, "min", zero)
+    let hi = vec(o, "max", lo)
+    let exponent = std.f32.max(num(o, "exponent", 1.0), EPS)
+    match pf.scene.json.text(o, "name", "") {
+        "lifetimerandom" => .Some(.Lifetime(min_max(o, 5.0)))
+        "sizerandom" => .Some(.Size { r: min_max(o, 1.0), exponent })
+        "alpharandom" => .Some(.Alpha { r: min_max(o, 1.0), exponent })
+        "colorrandom" => { let a = rgb(vec(o, "min", all(1.0))); .Some(.Color { lo: a, hi: match some3(o, "max") { .Some(b) => rgb(b), .None => a } }) }
+        "hsvcolorrandom" => .Some(.Hsv { h: span(o, "huemin", "huemax", 0.0, 1.0), s: span(o, "saturationmin", "saturationmax", 0.0, 1.0), v: span(o, "valuemin", "valuemax", 1.0, 1.0) })
+        "velocityrandom" => .Some(.Velocity { lo, hi })
+        "rotationrandom" => .Some(.Rotation { lo, hi })
+        "angularvelocityrandom" => .Some(.Spin { lo, hi })
+        "turbulentvelocityrandom" => .Some(.Turbulent { scale: num(o, "scale", 1.0), speed: span_of(o, "speedmin", "speedmax", 100.0), phase: span(o, "phasemin", "phasemax", 0.0, TAU), offset: num(o, "offset", 0.0), time: num(o, "timescale", 1.0) })
+        "mapsequencebetweencontrolpoints" | "mapsequencearoundcontrolpoint" => .Some(.Sequence { count: match some(o, "count") { .Some(n) => std.f32.max(n, 1.0), .None => 1.0 } })
+        "positionoffsetrandom" => .Some(.Offset(num(o, "distance", 0.0) * num(o, "scale", 1.0)))
+        "remapinitialvalue" => .Some(.Remap { point: index(o, "inputcontrolpoint0"), range: std.f32.max(num(o, "inputrangemax", 1.0), EPS), how: match pf.scene.json.text(o, "operation", "") { "add" => 1, "subtract" => 2, _ => 0 } })
+        _ => .None
+    }
+}
+
+priv fn operator(o: std.json.Value) -> Option<Op> {
+    let key = num(o, "id", 0.0).to_i64().to_u64()
+    let (start, point, origin) = (num(o, "starttime", 0.0), index(o, "controlpoint"), vec(o, "origin", all(0.0)))
+    let end = num(o, "endtime", start + 1.0)
+    let (fade_in, fade_out) = (fade(o, "blendinstart", "blendinend"), fade(o, "blendoutstart", "blendoutend"))
+    let phase = span(o, "phasemin", "phasemax", 0.0, TAU)
+    let freq = span_of(o, "frequencymin", "frequencymax", 1.0)
+    let drag = std.f32.max(num(o, "drag", 0.0), 0.0)
+    let inner = num(o, "distanceinner", 0.0)
+    let name = pf.scene.json.text(o, "name", "")
+    match name {
+        "movement" => .Some(.Movement { accel: vec(o, "gravity", all(0.0)) + vec(o, "force", all(0.0)), drag })
+        "angularmovement" => .Some(.Angular { force: vec(o, "force", all(0.0)), drag })
+        "alphafade" => .Some(.AlphaFade { fade_in: num(o, "fadeintime", 0.0), fade_out: num(o, "fadeouttime", 0.0) })
+        "alphachange" | "sizechange" => .Some(.Change { what: if name == "alphachange" { 0 } else { 1 }, a: vec(o, "startvalue", all(1.0)).lane(0), b: vec(o, "endvalue", all(0.0)).lane(0), start, end })
+        "colorchange" => {
+            if some3(o, "startvalue") is .None && some3(o, "endvalue") is .None { return .None }
+            .Some(.Color { own: some3(o, "startvalue") is .None, a: vec(o, "startvalue", all(1.0)), b: vec(o, "endvalue", all(0.0)), start, end })
+        }
+        "oscillatealpha" => .Some(.Oscillate { what: 0, key, freq, phase, scale: Range { lo: num(o, "scalemin", 0.0), hi: num(o, "scalemax", 1.0) }, fade_in, fade_out })
+        "oscillatesize" => .Some(.Oscillate { what: 1, key, freq, phase, scale: Range { lo: num(o, "scalemin", 1.0), hi: num(o, "scalemax", 1.0) }, fade_in, fade_out })
+        "turbulence" => .Some(.Turbulence { key, scale: num(o, "scale", 0.01), time: num(o, "timescale", 1.0), phase, mask: vec(o, "mask", all(1.0)), speed: span_of(o, "speedmin", "speedmax", 0.0), fade_in, fade_out })
+        "vortex" | "vortex_v2" => {
+            let a = num(o, "speedinner", 0.0)
+            let ring = name == "vortex_v2" && some(o, "ringradius") is .Some(_) && some(o, "ringwidth") is .Some(_)
+            .Some(.Vortex {
+                axis: unit(vec(o, "axis", v3(0.0, 0.0, 1.0))), point, origin, near: inner, far: num(o, "distanceouter", inner), a, b: num(o, "speedouter", a)
+                ring: num(o, "ringradius", 0.0), width: if ring { std.f32.max(num(o, "ringwidth", 0.0), EPS) } else { 0.0 }, pull: num(o, "ringpulldistance", 0.0), fade_in, fade_out
+            })
+        }
+        "controlpointattract" => .Some(.Attract { point, origin, reach: num(o, "threshold", std.f32.MAX), strength: num(o, "scale", 0.0) })
+        "boids" => .Some(.Boids { reach: std.f32.max(num(o, "neighborthreshold", 100.0), EPS), cohesion: num(o, "cohesionfactor", 0.0), alignment: num(o, "alignmentfactor", 0.0), separation: num(o, "separationfactor", 0.0) })
+        "capvelocity" => .Some(.Cap(num(o, "maxspeed", 0.0)))
+        "maintaindistancebetweencontrolpoints" => .Some(.Between(if point == std.u64.MAX { 0 } else { point }))
+        "maintaindistancetocontrolpoint" => .Some(.Toward { point, strength: num(o, "variablestrength", 1.0) })
+        "reducemovementnearcontrolpoint" => .Some(.Slow { point, near: inner, far: std.f32.max(num(o, "distanceouter", inner), inner), least: 1.0 / (1.0 + std.f32.max(num(o, "reductioninner", 0.0), 0.0)) })
+        "remapvalue" => {
+            let input = pf.scene.json.text(o, "input", "particlesystemtime")
+            let lo = some3(o, "outputrangemin")
+            let hi = some3(o, "outputrangemax")
+            .Some(.Remap {
+                input: if input.contains("audiospectrum") { 0 } else if input.contains("controlpoint") { 1 } else if input.contains("age") || input.contains("lifetime") { 2 } else if input.contains("random") { 3 } else { 4 }
+                key, point, scale: num(o, "transforminputscale", 1.0), invert: pf.scene.json.text(o, "operation", "") == "subtract"
+                shape: match pf.scene.json.text(o, "transformfunction", "") { "sine" => 1, "triangle" => 2, "sawtooth" => 3, "square" => 4, "simplexnoise" => 5, "fbmnoise" => 6, _ => 0 }
+                // One bound alone scales with the value; none at all is the value itself.
+                lo: match lo { .Some(a) => if hi is .Some(_) { a } else { all(0.0) }, .None => all(0.0) }, hi: match hi { .Some(b) => b, .None => lo ?? all(1.0) }
+                out: match pf.scene.json.text(o, "output", "") { "opacity" | "alpha" => 0, "size" => 1, "velocity" => 2, "speed" => 3, _ => 9 }
+            })
+        }
+        // shortcut: `oscillateposition` moves nothing, as in the Rust renderer; add its offset when a scene needs it.
+        _ => .None
+    }
+}
+
+/// Multipliers a scene puts on one placed system.
+@derive(Copy)
+priv struct Scale { rate: f32 = 1.0, count: f32 = 1.0, lifetime: f32 = 1.0, size: f32 = 1.0, speed: f32 = 1.0, alpha: f32 = 1.0, brightness: f32 = 1.0, color: simd<f32, 4> }
+
+@derive(Copy)
+priv struct Particle {
+    at: simd<f32, 4>, velocity: simd<f32, 4>, rotation: simd<f32, 4>, spin: simd<f32, 4>
+    color: simd<f32, 4>, base_color: simd<f32, 4>
+    size: f32, base_size: f32, alpha: f32, base_alpha: f32, age: f32, lifetime: f32, sequence: f32, seed: u64, alive: bool
+}
+
+@derive(Copy)
+priv struct Emission { due: f64 = 0.0, done: bool = false, cycle: f32 = 0.0, emitted: u64 = 0 }
+
+pub struct Sim {
+    system: System
+    priv seed: u64
+    priv rng: u64
+    priv time: f64 = 0.0
+    priv scale: Scale
+    priv particles: Vec<Particle> = []
+    priv free: Vec<u64> = []
+    priv alive: u64 = 0
+    priv emissions: Vec<Emission> = []
+    priv points: Vec<simd<f32, 4>> = []
+    priv flock: Vec<Particle> = []
+}
+
+priv fn split(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+priv fn fraction(x: u64) -> f32 { (x >> 40).to_f32() / 16777216.0 }
+/// A particle's own fixed random value for a key.
+priv fn fixed(seed: u64, key: u64, r: Range) -> f32 { r.lo + (r.hi - r.lo) * fraction(split(seed ^ split(key))) }
+
+priv fn lattice(x: i64, y: i64, z: i64) -> f32 {
+    fraction(split(x.to_u64().wrapping_mul(0x9E3779B9).wrapping_add(y.to_u64().wrapping_mul(0x85EBCA6B)).wrapping_add(z.to_u64().wrapping_mul(0xC2B2AE35)))) * 2.0 - 1.0
+}
+priv fn smooth(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn noise(x: f32, y: f32, z: f32) -> f32 {
+    let (xf, yf, zf) = (std.f32.floor(x), std.f32.floor(y), std.f32.floor(z))
+    let (fx, fy, fz) = (smooth(x - xf), smooth(y - yf), smooth(z - zf))
+    let (a, b, c) = (xf.to_i64(), yf.to_i64(), zf.to_i64())
+    let near = mix(mix(lattice(a, b, c), lattice(a + 1, b, c), fx), mix(lattice(a, b + 1, c), lattice(a + 1, b + 1, c), fx), fy)
+    let far = mix(mix(lattice(a, b, c + 1), lattice(a + 1, b, c + 1), fx), mix(lattice(a, b + 1, c + 1), lattice(a + 1, b + 1, c + 1), fx), fy)
+    mix(near, far, fz)
+}
+priv fn noise3(p: simd<f32, 4>, t: f32) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(p)
+    v3(noise(a[0] + t, a[1], a[2]), noise(a[0], a[1] + 37.31 + t, a[2]), noise(a[0], a[1], a[2] + 71.73 + t))
+}
+
+priv fn Sim.next(mut s: Sim) -> u64 {
+    let x = s.rng
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    s.rng = x
+    x.wrapping_mul(0x2545F4914F6CDD1D)
+}
+priv fn Sim.roll(mut s: Sim) -> f32 { fraction(s.next()) }
+priv fn Sim.within(mut s: Sim, r: Range) -> f32 { r.lo + (r.hi - r.lo) * s.roll() }
+priv fn Sim.between(mut s: Sim, a: f32, b: f32) -> f32 { s.within(sorted(a, b)) }
+priv fn Sim.within3(mut s: Sim, lo: simd<f32, 4>, hi: simd<f32, 4>) -> simd<f32, 4> {
+    let (a, b) = (std.simd.f32x4.to_array(lo), std.simd.f32x4.to_array(hi))
+    let x = s.between(a[0], b[0])
+    let y = s.between(a[1], b[1])
+    v3(x, y, s.between(a[2], b[2]))
+}
+priv fn Sim.direction(mut s: Sim) -> simd<f32, 4> {
+    let z = s.between(-1.0, 1.0)
+    let (sin, cos) = std.f32.sin_cos(s.between(0.0, TAU))
+    let r = std.f32.sqrt(std.f32.max(1.0 - z * z, 0.0))
+    v3(r * cos, r * sin, z)
+}
+
+pub fn Sim.new(move system: System, seed: u64) -> Sim {
+    let s = Sim { system, seed, rng: 0, scale: Scale { color: all(1.0) } }
+    s.reset()
+    s
+}
+
+/// `instanceoverride` of the scene object, with user properties already applied.
+pub fn Sim.apply(mut s: Sim, o: std.json.Value) {
+    s.scale = Scale {
+        rate: std.f32.max(num(o, "rate", 1.0), 0.0), count: std.f32.max(num(o, "count", 1.0), 0.0), lifetime: std.f32.max(num(o, "lifetime", 1.0), 0.0), size: std.f32.max(num(o, "size", 1.0), 0.0)
+        speed: num(o, "speed", 1.0), alpha: std.f32.max(num(o, "alpha", 1.0), 0.0), brightness: std.f32.max(num(o, "brightness", 1.0), 0.0)
+        color: match some3(o, "colorn") { .Some(c) => rgb(c), .None => match some3(o, "color") { .Some(c) => rgb(c), .None => all(1.0) } }
+    }
+}
+
+priv fn Sim.reset(mut s: Sim) {
+    s.rng = if s.seed == 0 { 0x9E3779B97F4A7C15 } else { s.seed }
+    s.time = 0.0
+    s.particles.clear()
+    s.free.clear()
+    s.alive = 0
+    s.emissions = [Emission {} for _e in s.system.emitters]
+    s.points = [p.offset for p in s.system.points]
+}
+
+pub fn Sim.set_pointer(mut s: Sim, x: f32, y: f32) {
+    for i in 0..s.points.len() { if s.system.points[i].pointer { s.points[i] = v3(x, y, 0.0) } }
+}
+
+/// Runs the system up to `time`; going back starts over.
+pub fn Sim.seek(mut s: Sim, time: f32) {
+    let to = time.to_f64()
+    if !(to >= 0.0) { return }
+    if to + 0.000000001 < s.time { s.reset() }
+    while s.time + STEP <= to + 0.000000001 { s.step() }
+}
+
+priv fn Sim.most(s: Sim) -> u64 { std.num.min(std.f64.round(s.system.most.to_f64() * s.scale.count.to_f64()).to_u64(), MOST) }
+
+priv fn Sim.step(mut s: Sim) {
+    s.time += STEP
+    let t = s.time.to_f32()
+    if s.system.boids { s.flock = s.particles.clone() }
+    for i in 0..s.particles.len() {
+        if s.particles[i].alive {
+            let p = s.particles[i]
+            if !moved(s.system.ops, s.points, s.flock, i, mut p, t) { p.alive = false; s.free.push(i); s.alive -= 1 }
+            s.particles[i] = p
+        }
+    }
+    if t + EPS >= s.system.start { for i in 0..s.system.emitters.len() { s.emit(i, t) } }
+}
+
+priv fn Sim.emit(mut s: Sim, i: u64, t: f32) {
+    let e = s.system.emitters[i]
+    let local = t - s.system.start - e.delay
+    if local < 0.0 || local > e.duration { return }
+    let m = s.emissions[i]
+    let active = true
+    if e.periodic {
+        let cycle = e.rest + e.burst
+        if cycle <= EPS { active = false } else {
+            m.cycle += STEP.to_f32()
+            if m.cycle >= cycle { m.cycle -= cycle; m.emitted = 0 }
+            active = m.cycle >= e.rest && m.cycle < cycle
+        }
+    }
+    let n: u64 = 0
+    if active {
+        m.due += e.rate.to_f64() * s.scale.rate.to_f64() * STEP
+        let whole = std.f64.floor(m.due)
+        m.due -= whole
+        n = std.num.min(whole.to_u64(), if e.per_period > m.emitted { e.per_period - m.emitted } else { 0 })
+        m.emitted += n
+        if e.instant && !m.done { m.done = true; n += s.most() - std.num.min(s.alive, s.most()) }
+    }
+    s.emissions[i] = m
+    for _k in 0..n { if s.alive >= s.most() { break }; s.spawn(e) }
+}
+
+priv fn point(points: Vec<simd<f32, 4>>, i: u64) -> simd<f32, 4> { if i < points.len() { points[i] } else { all(0.0) } }
+
+priv fn Sim.spawn(mut s: Sim, e: Emitter) {
+    let origin = point(s.points, e.point) + e.origin
+    let direction = s.direction()
+    let masked = direction * e.directions
+    let at = origin
+    if e.box {
+        let (near, far) = (std.simd.f32x4.to_array(std.simd.f32x4.abs(e.near)), std.simd.f32x4.to_array(std.simd.f32x4.abs(e.far)))
+        let o: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0u64..3 { o[k] = if near[k] <= EPS { s.between(-far[k], far[k]) } else { s.between(near[k], far[k]) } }
+        at = origin + std.simd.f32x4.from_array(o)
+    } else { at = origin + times(masked, s.between(e.near.lane(0), e.far.lane(0))) }
+    let way = times(if length(masked) > EPS { unit(masked) } else { direction }, e.sign)
+    if e.cone > 0.0 { way = unit(way * v3(1.0, 1.0, unit01(1.0 - e.cone))) }
+    let speed = if e.random_speed { s.between(e.speed.lo, e.speed.hi) } else { e.speed.lo }
+    let zero = all(0.0)
+    let p = Particle { at, velocity: times(way, speed), rotation: zero, spin: zero, color: all(1.0), base_color: zero, size: 1.0, base_size: 0.0, alpha: 1.0, base_alpha: 0.0, age: 0.0, lifetime: 5.0, sequence: 0.0, seed: 0, alive: true }
+    let remap: f32 = 1.0
+    for k in 0..s.system.inits.len() {
+        match s.system.inits[k] {
+            .Lifetime(r) => p.lifetime = std.f32.max(s.within(r), 0.001)
+            .Size { r, exponent } => p.size = std.f32.max(r.lo + (r.hi - r.lo) * std.f32.pow(s.roll(), exponent), 0.0)
+            .Alpha { r, exponent } => p.alpha = unit01(r.lo + (r.hi - r.lo) * std.f32.pow(s.roll(), exponent))
+            .Color { lo, hi } => p.color = std.simd.f32x4.clamp(s.within3(lo, hi), 0.0, 1.0)
+            .Hsv { h, s: sat, v } => {
+                let hue = s.within(h)
+                let q = unit01(s.within(sat))
+                p.color = hsv(hue, q, unit01(s.within(v)))
+            }
+            .Velocity { lo, hi } => p.velocity = p.velocity + s.within3(lo, hi)
+            .Rotation { lo, hi } => p.rotation = s.within3(lo, hi)
+            .Spin { lo, hi } => p.spin = s.within3(lo, hi)
+            .Turbulent { scale, speed, phase, offset, time } => {
+                let way = unit(noise3(times(p.at, scale) + all(offset), s.within(phase) * time))
+                p.velocity = p.velocity + times(way, s.within(speed))
+            }
+            .Sequence { count } => p.sequence = wrap1(s.roll() * count)
+            .Offset(d) => p.at = p.at + times(s.direction(), d)
+            .Remap { point: c, range, how } => {
+                let x = unit01(length(p.at - point(s.points, c)) / range)
+                remap = std.f32.max(remap * (match how { 1 => 1.0 + x, 2 => 1.0 - x, _ => x }), EPS)
+            }
+        }
+    }
+    p.lifetime = std.f32.max(p.lifetime * s.scale.lifetime, 0.001)
+    p.size = std.f32.clamp(p.size * s.scale.size * remap, 0.0, 1000000.0)
+    p.velocity = times(p.velocity, s.scale.speed)
+    p.alpha = unit01(p.alpha * s.scale.alpha)
+    p.color = times(p.color, s.scale.brightness) * s.scale.color
+    p.base_size = p.size
+    p.base_alpha = p.alpha
+    p.base_color = p.color
+    p.seed = s.next()
+    s.alive += 1
+    if s.free.is_empty() { s.particles.push(p) } else {
+        let last = s.free.len() - 1
+        let slot = s.free[last]
+        s.free.truncate(last)
+        s.particles[slot] = p
+    }
+}
+
+priv fn hsv(hue: f32, s: f32, v: f32) -> simd<f32, 4> {
+    let h = wrap1(hue) * 6.0
+    let i = std.f32.floor(h)
+    let f = h - i
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)))
+    match i.to_u64() % 6 { 0 => v3(v, t, p), 1 => v3(q, v, p), 2 => v3(p, v, t), 3 => v3(p, q, v), 4 => v3(t, p, v), _ => v3(v, p, q) }
+}
+
+priv fn window(age: f32, start: f32, end: f32) -> f32 { unit01((age - start) / std.f32.max(end - start, EPS)) }
+/// How much an operator applies at this age, from its blend-in and blend-out windows.
+priv fn strength(age: f32, a: Fade, b: Fade) -> f32 {
+    let x: f32 = if !a.on { 1.0 } else if a.to > a.from_ { unit01((age - a.from_) / (a.to - a.from_)) } else if age >= a.from_ { 1.0 } else { 0.0 }
+    let y: f32 = if !b.on { 1.0 } else if b.to > b.from_ { unit01((b.to - age) / (b.to - b.from_)) } else if age <= b.from_ { 1.0 } else { 0.0 }
+    x * y
+}
+
+/// One step of one particle; false when its life is over.
+priv fn moved(ops: Vec<Op>, points: Vec<simd<f32, 4>>, flock: Vec<Particle>, self_: u64, mut p: Particle, t: f32) -> bool {
+    let dt = STEP.to_f32()
+    p.age += dt
+    if p.age >= p.lifetime { return false }
+    let age = p.age
+    let (alpha, size, color) = (p.base_alpha, p.base_size, p.base_color)
+    let accel = all(0.0)
+    let v = p.velocity
+    let drag: f32 = 0.0
+    let spin_drag: f32 = 0.0
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Movement { accel: a, drag: d } => { accel = accel + a; drag += d }
+            .Angular { force, drag: d } => { p.spin = p.spin + times(force, dt); spin_drag += d }
+            .AlphaFade { fade_in, fade_out } => {
+                let a: f32 = if fade_in > EPS { unit01(age / fade_in) } else { 1.0 }
+                let b: f32 = if fade_out > EPS && age > std.f32.max(p.lifetime - fade_out, 0.0) { unit01((p.lifetime - age) / fade_out) } else { 1.0 }
+                alpha = p.base_alpha * a * b
+            }
+            .Change { what, a, b, start, end } => { let k = a + (b - a) * window(age, start, end); if what == 0 { alpha = p.base_alpha * k } else { size = p.base_size * k } }
+            .Color { own, a, b, start, end } => { let from = if own { p.base_color } else { a }; color = from + times(b - from, window(age, start, end)) }
+            .Oscillate { what, key, freq, phase, scale, fade_in, fade_out } => {
+                let f = fixed(p.seed, key ^ (if what == 0 { 0x11 } else { 0x44 }), freq)
+                let k = (scale.lo + (scale.hi - scale.lo) * (0.5 + 0.5 * std.f32.sin(TAU * f * age + fixed(p.seed, key, phase)))) * strength(age, fade_in, fade_out)
+                if what == 0 { alpha *= k } else { size *= k }
+            }
+            .Turbulence { key, scale, time, phase, mask, speed, fade_in, fade_out } => {
+                let way = unit(noise3(times(p.at, scale) + all(fixed(p.seed, key, phase)), t * time)) * mask
+                v = v + times(way, fixed(p.seed, key ^ 0x55, speed) * dt * strength(age, fade_in, fade_out))
+            }
+            .Vortex { axis, point: c, origin, near, far, a, b, ring, width, pull, fade_in, fade_out } => {
+                let rel = p.at - (point(points, c) + origin)
+                let radial = rel - times(axis, dot(axis, rel))
+                let d = length(radial)
+                let speed = if far <= near + EPS { b } else { a + (b - a) * unit01((d - near) / (far - near)) }
+                v = v + times(unit(cross(axis, radial)), speed * dt * strength(age, fade_in, fade_out))
+                let off = std.f32.abs(d - ring)
+                if width > 0.0 && off <= width { v = v + times(unit(radial), pull * (1.0 - off / width) * dt) }
+            }
+            .Attract { point: c, origin, reach, strength: k } => {
+                let to = point(points, c) + origin - p.at
+                let d = length(to)
+                if d > EPS && d <= reach { accel = accel + times(unit(to), k / std.f32.max(d, 1.0)) }
+            }
+            .Boids { reach, cohesion, alignment, separation } => {
+                let (together, along, apart) = (all(0.0), all(0.0), all(0.0))
+                let n: f32 = 0.0
+                for j in 0..flock.len() {
+                    if j == self_ || !flock[j].alive { continue }
+                    let to = flock[j].at - p.at
+                    let d = length(to)
+                    if d > EPS && d < reach { together = together + to; along = along + flock[j].velocity; apart = apart + times(to, 1.0 / (d * d)); n += 1.0 }
+                }
+                if n > 0.0 { v = v + times(times(together, cohesion / n) + times(times(along, 1.0 / n) - v, alignment) + times(apart, separation), dt) }
+            }
+            .Cap(most) => { let speed = length(v); if most > 0.0 && speed > most { v = times(v, most / speed) } }
+            .Between(c) => { if c + 1 < points.len() { let to = points[c] + times(points[c + 1] - points[c], unit01(p.sequence)); v = v + times(to - p.at, dt * 0.5) } }
+            .Toward { point: c, strength: k } => v = v + times(unit(point(points, c) - p.at), k * dt)
+            .Slow { point: c, near, far, least } => {
+                let d = length(p.at - point(points, c))
+                v = times(v, if d <= near { least } else if d < far { least + (1.0 - least) * ((d - near) / std.f32.max(far - near, EPS)) } else { 1.0 })
+            }
+            .Remap { input, key, point: c, scale, shape, invert, lo, hi, out } => {
+                // shortcut: the audio input reads silence, as in the Rust renderer; pass the spectrum in when a scene needs it.
+                let x = scale * (match input { 0 => 0.0, 1 => unit01(length(p.at - point(points, c)) / 100.0), 2 => age, 3 => fixed(p.seed, key, Range { lo: 0.0, hi: 1.0 }), _ => t })
+                let y = unit01(match shape {
+                    1 => 0.5 + 0.5 * std.f32.sin(x * TAU)
+                    2 => 2.0 * std.f32.abs(wrap1(x) - 0.5)
+                    3 => wrap1(x)
+                    4 => if wrap1(x) < 0.5 { 0.0 } else { 1.0 }
+                    5 => noise(x, 0.0, 0.0) * 0.5 + 0.5
+                    6 => (noise(x, 0.0, 0.0) * 0.5 + noise(x * 2.0, 0.0, 0.0) * 0.25 + noise(x * 4.0, 0.0, 0.0) * 0.125 + noise(x * 8.0, 0.0, 0.0) * 0.0625) * 0.5 + 0.5
+                    _ => x
+                })
+                let r = lo + times(hi - lo, if invert { 1.0 - y } else { y })
+                match out {
+                    0 => alpha *= std.f32.clamp(r.lane(0), 0.0, 4.0)
+                    1 => size *= std.f32.clamp(r.lane(0), 0.0, 1000.0)
+                    2 => v = r
+                    3 => v = times(unit(v), r.lane(0))
+                    _ => {}
+                }
+            }
+        }
+    }
+    v = times(v + times(accel, dt), 1.0 / (1.0 + drag * dt))
+    p.spin = times(p.spin, 1.0 / (1.0 + spin_drag * dt))
+    p.at = p.at + times(v, dt)
+    p.velocity = v
+    p.rotation = p.rotation + times(p.spin, dt)
+    p.size = std.f32.clamp(size, 0.0, 1000000.0)
+    p.alpha = unit01(alpha)
+    p.color = std.simd.f32x4.max(color, all(0.0))
+    true
+}
+
+/// Appends one `SPRITE` per live particle, y down. `frames` is the sprite sheet, if any, in a
+/// texture of `res` pixels.
+pub fn Sim.sprites(s: Sim, frames: Vec<pf.scene.tex.Frame>, res: [f32; 4], tint: [f32; 3], alpha: f32, mut out: Vec<f32>) {
+    let n = frames.len()
+    let color = v3(tint[0], tint[1], tint[2])
+    let (w, h) = (std.f32.max(res[0], 1.0), std.f32.max(res[1], 1.0))
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        let half = p.size * 0.5
+        let a = p.alpha * alpha
+        if !p.alive || half <= 0.0 || a <= 0.0 { continue }
+        let (sin, cos) = std.f32.sin_cos(-p.rotation.lane(2))
+        let uv: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+        if n > 0 {
+            let f = frames[match s.system.sheet {
+                .First => 0
+                .Random => p.seed % n
+                // shortcut: plays the sheet once per lifetime times the multiplier; check against a scene that uses it.
+                .Sequence => (p.age / std.f32.max(p.lifetime, 0.001) * std.f32.max(s.system.speed, 0.0) * n.to_f32()).to_u64() % n
+            }]
+            uv = [f.x / w, f.y / h, f.wx / w, f.wy / h, f.hx / w, f.hy / h]
+        }
+        let c = std.simd.f32x4.to_array(p.color * color)
+        for x in [p.at.lane(0), -p.at.lane(1), half * cos, half * sin, uv[0], uv[1], uv[2], uv[3], uv[4], uv[5], c[0], c[1], c[2], a] { out.push(x) }
+    }
+}
+
+test "a system emits at its rate, ages out and repeats itself" {
+    let o = std.json.Value.parse("{\"maxcount\": 100, \"emitter\": [{\"name\": \"sphererandom\", \"rate\": 60, \"distancemax\": 10, \"speedmin\": 1, \"speedmax\": 5}], \"initializer\": [{\"name\": \"lifetimerandom\", \"min\": 0.5, \"max\": 0.5}], \"operator\": [{\"name\": \"movement\", \"gravity\": \"0 -10 0\"}]}")?
+    let s = Sim.new(System.read(o), 7)
+    s.seek(0.25)
+    assert s.alive >= 14 && s.alive <= 15
+    s.seek(3.0)
+    assert s.alive >= 28 && s.alive <= 31
+    let a: Vec<f32> = []
+    s.sprites([], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 1.0, mut a)
+    assert a.len() == s.alive * SPRITE
+    s.seek(0.0)
+    s.seek(3.0)
+    let b: Vec<f32> = []
+    s.sprites([], [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 1.0, mut b)
+    assert a == b
+}

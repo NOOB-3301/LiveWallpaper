@@ -89,6 +89,13 @@ pub shareable extern service Metal {
     @objc("setFragmentSamplerState:atIndex:") fn fragment_sampler(e: pf.mac.Id, s: pf.mac.Id, slot: u64);
     @objc("setScissorRect:") fn scissor(e: pf.mac.Id, move r: Scissor);
     @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(e: pf.mac.Id, kind: u64, from_: u64, n: u64);
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:") fn draw_many(e: pf.mac.Id, kind: u64, from_: u64, n: u64, times: u64);
+    @objc("setVertexBytes:length:atIndex:") fn vertex_words(e: pf.mac.Id, @ptr w: [u32], bytes: u64, slot: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn fragment_words(e: pf.mac.Id, @ptr w: [u32], bytes: u64, slot: u64);
+    @objc("setVertexBytes:length:atIndex:") fn vertex_floats(e: pf.mac.Id, @ptr f: [f32], bytes: u64, slot: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn fragment_floats(e: pf.mac.Id, @ptr f: [f32], bytes: u64, slot: u64);
+    @objc("newBufferWithBytes:length:options:") fn new_words(d: pf.mac.Id, @ptr w: [u32], bytes: u64, options: u64) -> Option<pf.mac.Id>;
+    @objc("newBufferWithBytes:length:options:") fn new_floats(d: pf.mac.Id, @ptr f: [f32], bytes: u64, options: u64) -> Option<pf.mac.Id>;
     @objc("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:") fn draw_indexed(e: pf.mac.Id, kind: u64, n: u64, ty: u64, b: pf.mac.Id, offset: u64);
 }
 
