@@ -27,7 +27,8 @@ pub struct App {
     room: Room = .All
     dark: bool = true
     list_view: bool = false
-    details: bool = false
+    /// How many cards the library draws; more on request.
+    most: u64 = 120
     search: str = ""
     focus: str = ""
     /// Ticked wallpapers, in the order they were ticked.
@@ -245,6 +246,7 @@ pub fn read_knobs(text: str) -> Vec<Knob> {
             _ => continue
         }
         let label = words_of(pf.scene.json.text(p, "text", key))
+        if label == "ui_browse_properties_scheme_color" { label = "Scheme color" }
         // Pictures and lines are only there to look at.
         if label.is_empty() { continue }
         let k = Knob { key: key.clone(), label, order: pf.scene.json.int(p, "order", 0), kind, start: setting_of(raw, pf.scene.json.text(p, "type", "") == "color") }

@@ -2,6 +2,13 @@
 /// full-screen preview. All of it belongs to the main thread.
 namespace pf.app
 
+/// The pipe that wakes the window; any thread may write to it.
+pub shareable extern service Wake {
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+    fn take(fd: i32, @ptr mut into: [u8], room: u64) -> i64 = "read"
+}
+
 pub extern service Desk {
     @objc("setMessageText:") fn set_message(a: pf.mac.Id, t: pf.mac.Id);
     @objc("setInformativeText:") fn set_about(a: pf.mac.Id, t: pf.mac.Id);
@@ -28,8 +35,6 @@ pub extern service Desk {
     @objc("currentThread") fn thread(class: pf.mac.Id) -> pf.mac.Id;
     @objc("threadDictionary") fn notes(thread: pf.mac.Id) -> pf.mac.Id;
     @objc("removeObjectForKey:") fn forget(d: pf.mac.Id, key: pf.mac.Id);
-    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
-    fn pipe(mut ends: [i32; 2]) -> i32 = "pipe"
     @c_symbol("pf_choose") fn choose_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> ()>;
     @c_symbol("pf_drag") fn drag_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> u64>;
     @c_symbol("pf_drop") fn drop_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> u64>;
@@ -80,14 +85,14 @@ priv fn note(key: str) -> Option<pf.mac.Id> needs { pf.mac.Objc, Desk } { pf.mac
 priv fn leave(key: str, v: pf.mac.Id) needs { pf.mac.Objc, Desk } { pf.mac.Objc.put(Desk.notes(Desk.thread(pf.mac.class(c"NSThread"))), v, pf.mac.word(key)) }
 
 /// Wakes the window with one byte: a menu's choice, or 0 for news from a thread.
-pub fn nudge(fd: i32, byte: u8) needs { Desk } { let _ = Desk.write(fd, [byte]) }
+pub fn nudge(fd: i32, byte: u8) needs { Wake } { let _ = Wake.write(fd, [byte]) }
 
 /// Choices from here on are for the menu that is open, and wake nobody.
 priv const HERE: i64 = 1000
 
 @c_fn("pf_choose")
 pub fn choose_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, sender: pf.mac.Id) {
-    provide { pf.mac.Objc, pf.mac.App, Desk } {
+    provide { pf.mac.Objc, pf.mac.App, Desk, Wake } {
         let tag = pf.mac.App.tag(sender)
         if tag >= HERE { leave("pf.choice", pf.mac.Objc.integer(pf.mac.class(c"NSNumber"), tag - HERE)) }
         else if note("pf.pipe") is .Some(fd) { nudge(pf.mac.App.integer(fd).to_i32(), tag.to_u8()) }
@@ -102,7 +107,7 @@ pub const DROPPED: u8 = 255
 
 @c_fn("pf_drop")
 pub fn drop_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, info: pf.mac.Id) -> u64 {
-    provide { pf.mac.Objc, pf.mac.App, Desk } {
+    provide { pf.mac.Objc, pf.mac.App, Desk, Wake } {
         let .Some(urls) = Desk.read(Desk.dragged(info), Desk.list(pf.mac.class(c"NSArray"), pf.mac.class(c"NSURL")), .None) else { return 0 }
         if pf.mac.Objc.count(urls) == 0 { return 0 }
         leave("pf.drop", urls)
@@ -362,4 +367,11 @@ test "preferences and menus work without a window" {
             assert pf.mac.Objc.count(Desk.items_of(m)) == 3
         }
     }
+}
+
+/// What is in the pipe; call it only when something is.
+pub fn nudges(fd: i32) -> Vec<u8> needs { Wake } {
+    let room = [0u8; 64]
+    let n = Wake.take(fd, mut room, 64)
+    [room[k] for k in 0..std.num.max(n, 0).to_u64()]
 }

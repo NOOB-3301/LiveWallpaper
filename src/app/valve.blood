@@ -46,67 +46,73 @@ pub enum Told {
 
 /// Works until `chores` closes.
 pub fn toil(chores: std.sync.Channel<Chore>, codes: std.sync.Channel<Vec<u8>>, cancel: std.sync.Atomic<bool>, say: (move Told) -> ())
-    needs { std.sys.Host, std.os.Libc, pty.PtySys, Term, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys, Term, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
     loop {
-        let .Ok(c) = try { chores.recv()? } else { return }
+        let got = try { chores.recv()? }
+        let .Ok(c) = got else { return }
         cancel.store(false, .Release)
-        match c {
-            .Look { custom, user } => look(custom, user, say)
-            .Install => {
-                let state = install(cancel, say)
-                if state is .Failed { .. } || state is .Missing { let _ = try { std.sys.Fs.remove_tree(tools_folder())? } }
-                say(.Tool { state })
-            }
-            .Rosetta => {
-                let (ok, text) = capture("/usr/bin/osascript", ["-e", "do shell script \"softwareupdate --install-rosetta --agree-to-license\" with administrator privileges"], 900)
-                if ok { say(.Tool { state: inspect(own_or_found("")) }) } else {
-                    // -128 is somebody pressing Cancel.
-                    if !text.contains("-128") { say(.Trouble { title: "Rosetta didn’t install", message: "Check your internet connection and try again. If this Mac has only standard accounts, ask an administrator to install Rosetta." }) }
-                    say(.Tool { state: .Rosetta })
-                }
-            }
-            .SignIn { path, user, password } => {
-                let r = sign_in(path, user, password, codes, cancel) { s => say(.Step { step: s.clone() }) }
-                if r is .Rosetta { say(.Tool { state: .Rosetta }) }
-                say(.Login { result: r })
-            }
-            .SignOut { path } => {
-                let _ = try { run_tool(path, ["+@NoPromptForPassword", "1", "+logout", "+quit"], Limits { idle: 5.0, updating: 5.0, hard: 10.0 }, cancel, false, { _ => false })? }
-                let _ = try { std.sys.Fs.remove_tree(steam_home())? }
-                say(.Account { known: false })
-                if path != own_tool() { say(.Trouble { title: "Steam sign-in failed", message: "Steam’s tool keeps its login in Steam’s normal folder. To remove it completely, sign out in the Steam app." }) }
-            }
-            .Owns { path, user } => {
-                say(.Owned { state: .Checking })
-                let seen = false
-                let listed = false
-                let bad = signed_in_run(path, ["+@NoPromptForPassword", "1", "+login", user, "+licenses_print", "+quit"], cancel, say) { l =>
-                    if whole_word(l, STEAM_APP) { seen = true }
-                    if l.contains("License packageID") { listed = true }
-                }
-                let state: Owned = if seen { .Yes } else if bad is .Some(b) { b } else if listed { .No } else { .Unsure { why: "Steam didn’t list your games. You can still try a download." } }
-                say(.Owned { state })
-            }
-            .FindShared { path, user } => {
-                say(.Shared { state: .Looking })
-                let text = ""
-                let bad = signed_in_run(path, ["+@NoPromptForPassword", "1", "+login", user, "+app_info_update", "1", "+app_info_print", STEAM_APP, "+quit"], cancel, say) { l => text.push(l); text.push("\n") }
-                let state: Shared = if bad is .Some(_) { .Failed { why: "Steam didn’t answer. Try again." } } else if shared_depot(text) is .Some(d) { .Offer { depot: d } }
-                    else { .Failed { why: "PaperFlow couldn’t find Wallpaper Engine’s shared files on Steam. Scenes that need them will show their preview only." } }
-                say(.Shared { state })
-            }
-            .FetchShared { path, user, depot } => { let state = fetch_shared(path, user, depot, cancel, say); say(.Shared { state }) }
-            .Download { path, user, find } => match download(path, user, find, cancel, say) {
-                .Ok(item) => { say(.Load { id: find.id.clone(), state: .Done }); say(.Got { id: find.id.clone(), item }) }
-                .Err(why) => {
-                    if why == .SignIn { say(.Account { known: false }) }
-                    if why == .NotOwned { say(.Owned { state: .No }) }
-                    if why == .NoRosetta { say(.Tool { state: .Rosetta }) }
-                    say(.Load { id: find.id.clone(), state: .Failed { why } })
-                }
+        attend(c, codes, cancel, say)
+        say(.Idle)
+    }
+}
+
+priv fn attend(c: Chore, codes: std.sync.Channel<Vec<u8>>, cancel: std.sync.Atomic<bool>, say: (move Told) -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys, Term, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
+    match c {
+        .Look { custom, user } => look(custom.clone(), user.clone(), say)
+        .Install => {
+            let state = install(cancel, say)
+            if state is .Failed { .. } || state is .Missing { let _ = try { std.sys.Fs.remove_tree(tools_folder())? } }
+            say(.Tool { state })
+        }
+        .Rosetta => {
+            let (ok, text) = capture("/usr/bin/osascript", ["-e", "do shell script \"softwareupdate --install-rosetta --agree-to-license\" with administrator privileges"], 900)
+            if ok { say(.Tool { state: inspect(own_or_found("")) }) } else {
+                // -128 is somebody pressing Cancel.
+                if !text.contains("-128") { say(.Trouble { title: "Rosetta didn’t install", message: "Check your internet connection and try again. If this Mac has only standard accounts, ask an administrator to install Rosetta." }) }
+                say(.Tool { state: .Rosetta })
             }
         }
-        say(.Idle)
+        .SignIn { path, user, password } => {
+            let r = sign_in(path, user, password, codes, cancel) { s => say(.Step { step: s.clone() }) }
+            if r is .Rosetta { say(.Tool { state: .Rosetta }) }
+            say(.Login { result: r })
+        }
+        .SignOut { path } => {
+            let _ = try { run_tool(path, ["+@NoPromptForPassword", "1", "+logout", "+quit"], Limits { idle: 5.0, updating: 5.0, hard: 10.0 }, cancel, false, { _ => false })? }
+            let _ = try { std.sys.Fs.remove_tree(steam_home())? }
+            say(.Account { known: false })
+            if path != own_tool() { say(.Trouble { title: "Steam sign-in failed", message: "Steam’s tool keeps its login in Steam’s normal folder. To remove it completely, sign out in the Steam app." }) }
+        }
+        .Owns { path, user } => {
+            say(.Owned { state: .Checking })
+            let seen = false
+            let listed = false
+            let bad = signed_in_run(path, ["+@NoPromptForPassword", "1", "+login", user.clone(), "+licenses_print", "+quit"], cancel, say) { l =>
+                if whole_word(l, STEAM_APP) { seen = true }
+                if l.contains("License packageID") { listed = true }
+            }
+            let state: Owned = if seen { .Yes } else if bad is .Some(b) { b } else if listed { .No } else { .Unsure { why: "Steam didn’t list your games. You can still try a download." } }
+            say(.Owned { state })
+        }
+        .FindShared { path, user } => {
+            say(.Shared { state: .Looking })
+            let text = ""
+            let bad = signed_in_run(path, ["+@NoPromptForPassword", "1", "+login", user.clone(), "+app_info_update", "1", "+app_info_print", STEAM_APP, "+quit"], cancel, say) { l => text.push(l); text.push("\n") }
+            let state: Shared = if bad is .Some(_) { .Failed { why: "Steam didn’t answer. Try again." } } else if shared_depot(text) is .Some(d) { .Offer { depot: d } }
+                else { .Failed { why: "PaperFlow couldn’t find Wallpaper Engine’s shared files on Steam. Scenes that need them will show their preview only." } }
+            say(.Shared { state })
+        }
+        .FetchShared { path, user, depot } => { let state = fetch_shared(path, user, depot, cancel, say); say(.Shared { state }) }
+        .Download { path, user, find } => match download(path, user, find, cancel, say) {
+            .Ok(item) => { say(.Load { id: find.id.clone(), state: .Done }); say(.Got { id: find.id.clone(), item }) }
+            .Err(why) => {
+                if why == .SignIn { say(.Account { known: false }) }
+                if why == .NotOwned { say(.Owned { state: .No }) }
+                if why == .NoRosetta { say(.Tool { state: .Rosetta }) }
+                say(.Load { id: find.id.clone(), state: .Failed { why } })
+            }
+        }
     }
 }
 
@@ -171,7 +177,7 @@ priv fn stored(path: str, user: str) -> bool needs { std.sys.Fs, pf.core.Where }
 priv fn broken(why: str) -> Tool { .Failed { title: "The Steam tool didn’t install correctly", message: "Remove it in Steam Setup and install it again. ($why)" } }
 
 /// Fetches the tool from Valve and starts it once, so that it brings itself up to date.
-priv fn install(cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Tool needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where } {
+priv fn install(cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Tool needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys, pf.core.Where } {
     say(.Tool { state: .Installing { what: "Downloading from Valve…", part: .None } })
     let folder = tools_folder()
     let partial = "$folder.partial"
@@ -237,7 +243,7 @@ priv fn portion(line: str) -> Option<f64> {
 }
 
 /// Runs a command that needs the stored login; gives an answer when the login or the tool is the trouble.
-priv fn signed_in_run(path: str, args: [str], cancel: std.sync.Atomic<bool>, say: (move Told) -> (), line: str -> ()) -> Option<Owned> needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where } {
+priv fn signed_in_run(path: str, args: [str], cancel: std.sync.Atomic<bool>, say: (move Told) -> (), line: str -> ()) -> Option<Owned> needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys, pf.core.Where } {
     let ran = try { run_tool(path, args, Limits {}, cancel, false, { b => if b is .Line { text, .. } { line(text) }; false })? }
     let .Ok(r) = ran else { return .Some(.Unsure { why: "Steam’s tool could not be started. You can still try a download." }) }
     if r.result == .Some(.Refused { why: .SignIn }) {
@@ -315,7 +321,7 @@ priv fn find_assets(folder: str, depth: u64) -> Option<str> needs { std.sys.Fs }
     .None
 }
 
-priv fn fetch_shared(path: str, user: str, depot: Depot, cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Shared needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where } {
+priv fn fetch_shared(path: str, user: str, depot: Depot, cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Shared needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys, pf.core.Where } {
     let (_, room) = capture("/bin/df", ["-k", pf.core.Where.home()], 20)
     let rows = room.trim().split("\n")
     let cells: Vec<str> = [c.clone() for c in (rows.get(rows.len() - 1) ?? "").split(" ") if !c.is_empty()]
@@ -384,7 +390,7 @@ priv fn further(shown: std.sync.Atomic<u64>, part: f64, id: str, say: (move Told
 }
 
 priv fn download(path: str, user: str, f: Find, cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Result<pf.core.Item, Oops>
-    needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
     if !good_name(user) { return .Err(.NoName) }
     if !is_item(f.id) { return .Err(.BadLink) }
     say(.Load { id: f.id.clone(), state: .SigningIn })

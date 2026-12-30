@@ -31,7 +31,7 @@ priv const STEAM: str = "https://api.steampowered.com"
 priv const RELEASE: str = "https://api.github.com/repos/NOOB-3301/LiveWallpaper/releases/latest"
 
 /// Takes errands until `list` closes.
-pub fn run_errands(list: std.sync.Channel<Errand>, say: (move Brought) -> ()) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
+pub fn run_errands(list: std.sync.Channel<Errand>, say: (move Brought) -> ()) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     loop {
         let .Ok(e) = try { list.recv()? } else { return }
         match e {
@@ -94,7 +94,7 @@ priv fn look_up(id: str) -> Result<Find, Oops> needs { std.sys.Process } {
 }
 
 /// Pictures from Steam are kept as files, so that they are fetched once.
-priv fn picture_of(source: str, w: u64, h: u64) -> Option<pf.mac.Bitmap> needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
+priv fn picture_of(source: str, w: u64, h: u64) -> Option<pf.mac.Bitmap> needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     if !source.starts_with("https://") { return pf.mac.still(source, is_movie(source), w, h) }
     let folder = "${pf.core.Where.home()}/Library/Caches/${pf.core.APP_ID}/Previews"
     let file = "$folder/${std.hash.xxh64(std.bytes.of_str(source), 0)}"

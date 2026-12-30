@@ -1,0 +1,771 @@
+/// The window, drawn from the state alone.
+namespace pf.app
+
+const SIDE: f32 = 214.0
+const PANEL: f32 = 316.0
+const EDGE: f32 = 24.0
+const GAP: f32 = 16.0
+
+struct Look { t: ui.Theme, m: ui.tokens.Theme, title: ui.StyleId, head: ui.StyleId, body: ui.StyleId, small: ui.StyleId, card: ui.StyleId, page: ui.StyleId }
+
+fn styles(mut v: ui.View<Msg>, a: App) -> Look {
+    let m: ui.tokens.Theme = if a.dark { .Dark } else { .Light }
+    let t = ui.kit.kit_theme(m)
+    Look { t: t.clone(), m
+        title: v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+        head: v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+        body: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+        small: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+        card: v.style(ui.Style { radius: 12.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(16.0) })
+        page: v.style(ui.Style { pad: ui.Insets.xy(EDGE, 20.0) })
+    }
+}
+
+/// `text` shortened to fit `w` points.
+fn cut(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> str {
+    if v.measure_text(text, font) <= w { return text.clone() }
+    let low: u64 = 0
+    let high = text.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if v.measure_text("${text[0..edge(text, mid)]}…", font) <= w { low = mid } else { high = mid }
+    }
+    "${text[0..edge(text, low)].trim()}…"
+}
+/// The last start of a letter at or before `at`.
+fn edge(text: str, at: u64) -> u64 { let n = at; while n > 0 && n < text.len() && text.byte(n) >= 128 && text.byte(n) < 192 { n -= 1 }; n }
+
+priv fn one(mut v: ui.View<Msg>, key: str, text: str, w: f32, pt: f32, face: u8, color: ui.Color) {
+    let font = ui.Font.sized(pt, face)
+    let s = cut(mut v, text, w, font)
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.text(key, s, st)
+}
+priv fn long(mut v: ui.View<Msg>, key: str, text: str, st: ui.StyleId) { v.text_box(key, text, .Fill, .Hug, st) }
+
+priv fn press(mut v: ui.View<Msg>, l: Look, key: str, label: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled: off }, l.m, msg)
+}
+priv fn plain_press(mut v: ui.View<Msg>, l: Look, key: str, label: str, deed: Deed) { press(mut v, l, key, label, .Secondary, false, .Do { deed }) }
+priv fn sign(mut v: ui.View<Msg>, l: Look, key: str, label: str, symbol: str, move msg: Msg) { ui.kit.icon_button(mut v, key, label, symbol, .Sm, .Secondary, l.m, msg) }
+
+priv fn title(mut v: ui.View<Msg>, l: Look, text: str, under: str) {
+    v.col("title", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("t", text, l.title)
+        if !under.is_empty() { long(mut v, "u", under, l.small) }
+    }
+}
+/// A label on the left, its control on the right.
+priv fn setting(mut v: ui.View<Msg>, l: Look, key: str, label: str, control: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { gap: 10.0, align: .Center, min_h: 28.0 }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, l.body)
+        control(mut v)
+    }
+}
+/// A switch.
+priv fn turn(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style { radius: 10.0, bg: .Some(if on { l.t.accent } else { l.t.border }), pad: ui.Insets.all(2.0) })
+    let knob = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)) })
+    v.row(key, ui.Box { gap: 10.0, align: .Center, min_h: 28.0 }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, l.body)
+        v.row("track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, style: track, justify: if on { .End } else { .Start } }) { mut v => v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob }) }
+        v.on_click(msg)
+        v.describe_switch(on)
+        v.describe_label(label)
+    }
+}
+priv fn slide(mut v: ui.View<Msg>, l: Look, label: str, what: Slide, value: f64, low: f64, high: f64) {
+    setting(mut v, l, label, label) { mut v =>
+        ui.kit.slider(mut v, "s", label, value.to_f32(), ui.kit.SliderSpec { min: low.to_f32(), max: high.to_f32(), step: 0.01, width: 120.0 }, l.m, { x => Msg.Slide { what, value: x.to_f64() } })
+        v.text_box("n", percent(value), .Fixed { pt: 40.0 }, .Hug, l.small)
+    }
+}
+priv fn percent(x: f64) -> str { "${std.f64.round(x * 100.0).to_i64()}%" }
+
+/// A picture by its name, or a quiet box until it is there.
+priv fn show_picture(mut v: ui.View<Msg>, l: Look, a: App, name: str, symbol: str, w: f32, h: f32, radius: f32) {
+    if a.pictures.contains(name) {
+        let st = v.style(ui.Style { radius, clip_children: true })
+        if a.pictures.get_cloned(name) is .Some(id) { v.image_styled("pic", ui.Size { w, h }, id, st) }
+        return
+    }
+    let st = v.style(ui.Style { radius, bg: .Some(l.t.border) })
+    v.col("pic", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st, align: .Center, justify: .Center }) { mut v =>
+        v.system_symbol("s", symbol, 28.0, 22.0, 0, .Color { color: l.t.subtle })
+    }
+}
+
+/// The pictures the window needs now: name, source and size.
+pub fn wanted(a: App) -> Vec<(str, str, (u64, u64))> {
+    let out: Vec<(str, str, (u64, u64))> = []
+    let ids: Vec<str> = []
+    match a.room {
+        .Workshop => {
+            if a.detail is .Some(f) { out.push(("W:${f.id}", f.preview.clone(), STAGE)); for x in a.more { out.push(("w:${x.id}", x.preview.clone(), CARD)) } }
+            for f in a.finds { out.push(("w:${f.id}", f.preview.clone(), CARD)) }
+        }
+        .Downloads => { for x in a.loads { out.push(("w:${x.find.id}", x.find.preview.clone(), CARD)) } }
+        .Steam | .Settings => {}
+        .Lists => { for p in a.state.playlists { for k in 0..std.num.min(p.items.len(), 3) { ids.push(p.items[k].clone()) } } }
+        .List { id } => { if a.list(id) is .Some(p) { ids = p.items.clone() } }
+        _ => {
+            for i in a.visible() { if ids.len() < a.most { ids.push(i.id.clone()) } }
+            if a.state.item(a.focus) is .Some(i) && source_picture(i) is .Some(s) { out.push(("I:${i.id}", s, STAGE)) }
+        }
+    }
+    for id in ids { if a.state.item(id) is .Some(i) && source_picture(i) is .Some(s) { out.push(("i:$id", s, CARD)) } }
+    out
+}
+priv fn source_picture(i: pf.core.Item) -> Option<str> { if i.preview is .Some(p) { return .Some(p.clone()) }; if i.is_scene() { .None } else { .Some(i.path.clone()) } }
+
+// ---- the frame -------------------------------------------------------------------------------------------
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let l = styles(mut v, a)
+    let bg = v.style(ui.Style { bg: .Some(l.t.bg) })
+    v.row("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        side(mut v, l, a)
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if !a.message.is_empty() { banner(mut v, l, "message", a.message, "Dismiss", .Dismiss) }
+            match a.room {
+                .Lists => lists(mut v, l, a)
+                .List { id } => { if a.list(id) is .Some(p) { one_list(mut v, l, a, p) } }
+                .Workshop => { if a.detail is .Some(f) { detail(mut v, l, a, f) } else { workshop(mut v, l, a) } }
+                .Downloads => downloads(mut v, l, a)
+                .Steam => steam(mut v, l, a)
+                .Settings => settings(mut v, l, a)
+                _ => library(mut v, l, a)
+            }
+        }
+    }
+}
+
+priv fn banner(mut v: ui.View<Msg>, l: Look, key: str, text: str, button: str, deed: Deed) {
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets.xy(EDGE, 8.0) })
+    v.row(key, ui.Box { style: st, gap: 12.0, align: .Center }) { mut v =>
+        v.system_symbol("s", "info.circle", 18.0, 14.0, 0, .Color { color: l.t.accent })
+        long(mut v, "t", text, l.body)
+        plain_press(mut v, l, "b", button, deed)
+    }
+}
+
+priv fn entry(mut v: ui.View<Msg>, l: Look, a: App, key: str, label: str, symbol: str, count: u64, room: Room) {
+    let on = a.room == room
+    let st = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(8.0, 6.0), bg: if on { .Some(l.t.border) } else { .None }, hover_bg: .Some(l.t.border.scale_alpha(0.6)) })
+    v.row(key, ui.Box { style: st, gap: 8.0, align: .Center }) { mut v =>
+        v.system_symbol("s", symbol, 18.0, 13.0, 0, .Color { color: if on { l.t.accent } else { l.t.muted } })
+        one(mut v, "t", label, SIDE - 90.0, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, l.t.text)
+        v.space()
+        if count > 0 { v.text("n", "$count", l.small) }
+        v.on_click(.Go { room: room.clone() })
+        v.describe_label(label)
+    }
+}
+
+priv fn side(mut v: ui.View<Msg>, l: Look, a: App) {
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets { left: 10.0, top: 46.0, right: 10.0, bottom: 12.0 } })
+    let cap = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(l.t.subtle), pad: ui.Insets { left: 8.0, top: 14.0, right: 0.0, bottom: 4.0 } })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, style: st, gap: 1.0 }) { mut v =>
+        v.scroll("rooms", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            v.text("c1", "Library", cap)
+            entry(mut v, l, a, "all", "All Wallpapers", "photo.on.rectangle", a.state.items.len(), .All)
+            entry(mut v, l, a, "desk", "Desktop", "desktopcomputer", 0, .Desk)
+            entry(mut v, l, a, "lock", "Lock Screen", "lock", 0, .Lock)
+            entry(mut v, l, a, "scenes", "Scenes", "sparkles", 0, .Scenes)
+            v.text("c2", "Playlists", cap)
+            entry(mut v, l, a, "lists", "All Playlists", "rectangle.stack", a.state.playlists.len(), .Lists)
+            for p in a.state.playlists { entry(mut v, l, a, "p${p.id}", p.name, "music.note.list", p.items.len(), .List { id: p.id.clone() }) }
+            v.text("c3", "Discover", cap)
+            entry(mut v, l, a, "workshop", "Workshop", "square.grid.2x2", 0, .Workshop)
+            let busy: u64 = 0
+            for x in a.loads { if !(x.state is .Done || x.state is .Failed { .. }) { busy += 1 } }
+            entry(mut v, l, a, "loads", "Downloads", "arrow.down.circle", busy, .Downloads)
+            entry(mut v, l, a, "steam", "Steam Setup", "key", 0, .Steam)
+        }
+        if !a.newer.is_empty() { ui.kit.button(mut v, "newer", "Get PaperFlow ${a.newer}", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, l.m, .Do { deed: .GetUpdate }) }
+        let line = if !a.up { "Service not connected" } else { match a.status.playback { .Playing => "Playing", .Paused => "Paused", .Stopped => "Stopped" } }
+        v.row("state", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+            let dot = v.style(ui.Style { radius: 4.0, bg: .Some(if a.up && a.status.playback is .Playing { ui.Color.from_rgb(0x34c759, 1.0) } else { l.t.subtle }) })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            v.text_box("t", line, .Fill, .Hug, l.small)
+            ui.kit.icon_button(mut v, "more", "Service", "ellipsis", .Sm, .Ghost, l.m, .Do { deed: .ServiceMenu })
+        }
+        v.row("run", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if !a.up { ui.kit.button(mut v, "connect", "Connect", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, l.m, .Do { deed: .Connect }); return }
+            ui.kit.button(mut v, "go", if a.running() { "Stop" } else { "Start" }, ui.kit.ButtonStyle { kind: if a.running() { .Secondary } else { .Primary }, size: .Sm, fill: true, disabled: a.state.items.is_empty() }, l.m, .Do { deed: .StartStop })
+            if a.running() { sign(mut v, l, "pause", if a.status.playback is .Paused { "Resume" } else { "Pause" }, if a.status.playback is .Paused { "play.fill" } else { "pause.fill" }, .Do { deed: .Pause }) }
+            sign(mut v, l, "mute", if a.state.muted { "Turn sound on" } else { "Turn sound off" }, if a.state.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, .Do { deed: .Mute })
+            sign(mut v, l, "settings", "Settings", "gearshape", .Do { deed: .Settings })
+        }
+    }
+}
+
+// ---- the library -----------------------------------------------------------------------------------------
+
+priv fn search_field(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str, w: f32, send: (move str) -> Msg) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(l.t.surface), border_w: 1.0, border: .Some(l.t.border), pad: ui.Insets.xy(10.0, 5.0), color: .Some(l.t.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.field(key, label, value, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, style: st }, send)
+}
+
+priv fn library(mut v: ui.View<Msg>, l: Look, a: App) {
+    let shown = a.visible()
+    let choosing = a.room is .Choose { .. }
+    let panel = !choosing && a.state.item(a.focus) is .Some(_)
+    let wide = v.vp().w - SIDE - EDGE * 2.0 - (if panel { PANEL } else { 0.0 })
+    v.row("library", ui.Box { h: .Fill }) { mut v =>
+        v.col("left", ui.Box { h: .Fill }) { mut v =>
+            v.col("top", ui.Box { style: l.page, gap: 12.0 }) { mut v =>
+                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("title", match a.room { .Desk => "Desktop", .Lock => "Lock Screen", .Scenes => "Scenes", .Choose { .. } => "Add Wallpapers", _ => "All Wallpapers" }, l.title)
+                    v.space()
+                    if !choosing { ui.kit.button(mut v, "add", "Add…", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, l.m, .Do { deed: .AddMenu }) }
+                }
+                v.row("tools", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    search_field(mut v, l, "search", "Search", a.search, 200.0, { move t => Msg.Search { text: t } })
+                    v.text("count", if a.importing > 0 { "Importing ${a.importing}…" } else { count_of(shown.len()) }, l.small)
+                    v.space()
+                    if !choosing {
+                        plain_press(mut v, l, "tick", if a.ticking { "Done" } else { "Select" }, .Ticking)
+                        sign(mut v, l, "layout", if a.list_view { "Show as grid" } else { "Show as list" }, if a.list_view { "square.grid.2x2" } else { "list.bullet" }, .Do { deed: .Layout })
+                    }
+                }
+                if a.ticking { ticking_bar(mut v, l, a, choosing) }
+            }
+            if shown.is_empty() { nothing(mut v, l, a); return }
+            v.scroll("items", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: EDGE, top: 2.0, right: EDGE, bottom: 24.0 } }) { mut v =>
+                let n = std.num.min(shown.len(), a.most)
+                if a.list_view { for k in 0..n { line(mut v, l, a, shown[k], wide) } } else {
+                    let columns = std.num.max(1, ((wide + GAP) / 212.0).to_u64())
+                    let w = (wide - GAP * (columns - 1).to_f32()) / columns.to_f32()
+                    for r in 0..(n + columns - 1) / columns {
+                        v.row_ix(r, ui.Box { gap: GAP }) { mut v => for k in r * columns..std.num.min(n, (r + 1) * columns) { card(mut v, l, a, shown[k], w) } }
+                    }
+                }
+                if n < shown.len() { plain_press(mut v, l, "longer", "Show More", .Longer) }
+            }
+        }
+        if panel && a.state.item(a.focus) is .Some(i) { inspector(mut v, l, a, i) }
+    }
+}
+
+priv fn ticking_bar(mut v: ui.View<Msg>, l: Look, a: App, choosing: bool) {
+    let none = a.ticked.is_empty()
+    v.row("ticking", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("n", if none { "Click wallpapers to select them." } else { "${a.ticked.len()} selected" }, l.small)
+        v.space()
+        plain_press(mut v, l, "all", "Select All", .TickAll)
+        press(mut v, l, "list", if choosing { "Add to Playlist" } else { "Add to Playlist…" }, .Primary, none, .Do { deed: .AddTicked })
+        if !choosing { press(mut v, l, "remove", "Remove…", .Danger, none, .Do { deed: .Remove }) }
+    }
+}
+
+priv fn nothing(mut v: ui.View<Msg>, l: Look, a: App) {
+    let (head, text, button): (str, str, Option<Deed>) = if !a.search.trim().is_empty() { ("No results", "Nothing here matches “${a.search.trim()}”.", .None) } else { match a.room {
+        .Desk => ("Nothing on the desktop", "Choose a wallpaper and set it as Desktop.", .None)
+        .Lock => ("Nothing on the lock screen", "Choose a wallpaper and set it as Lock Screen.", .None)
+        .Choose { .. } => ("Everything is in it already", "Every wallpaper of your library is in this playlist.", .None)
+        .Scenes => ("No scenes yet", "Import a Wallpaper Engine scene, or download one from the Workshop.", .Some(.Import))
+        _ => ("Your library is empty", "Drop videos or Wallpaper Engine folders here, or choose them.", .Some(.Import))
+    } }
+    empty(mut v, l, "photo.on.rectangle", head, text, "Import Wallpapers…", button)
+}
+priv fn empty(mut v: ui.View<Msg>, l: Look, symbol: str, head: str, text: str, label: str, deed: Option<Deed>) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(EDGE) }) { mut v =>
+        v.system_symbol("s", symbol, 48.0, 38.0, 0, .Color { color: l.t.subtle })
+        v.text("h", head, l.head)
+        let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(l.t.muted) })
+        v.text_box("t", text, .Fixed { pt: 380.0 }, .Hug, st)
+        if deed is .Some(d) { ui.kit.button(mut v, "b", label, ui.kit.ButtonStyle { kind: .Primary }, l.m, .Do { deed: d }) }
+    }
+}
+
+/// Where a wallpaper is set, and what it is.
+priv fn about(a: App, i: pf.core.Item) -> str {
+    if a.broken(i.id) { return "Missing or unreadable" }
+    let s = if i.is_scene() { "Scene" } else { "Video" }
+    if i.scene is .Some(x) { match x.support { .Full => {}, .Partial => s = "$s · Partly supported", .PreviewOnly => s = "$s · Preview only" } }
+    let at = a.places(i.id)
+    if at.len() == 2 { "Desktop & Lock Screen · $s" } else if at.len() == 1 { "${at[0].label()} · $s" } else { s }
+}
+
+priv fn mark(mut v: ui.View<Msg>, l: Look, on: bool) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+    v.col("mark", ui.Box { w: .Hug, style: st }) { mut v => v.system_symbol("m", if on { "checkmark.circle.fill" } else { "circle" }, 22.0, 18.0, 2, .Color { color: if on { l.t.accent } else { ui.Color.from_rgb(0xffffff, 0.9) } }) }
+}
+
+priv fn card(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item, w: f32) {
+    let on = !a.ticking && a.focus == i.id
+    let st = v.style(ui.Style { radius: 12.0, pad: ui.Insets.all(5.0), border_w: 2.0, border: .Some(if on { l.t.accent } else { ui.Color.clear() }), hover_bg: .Some(l.t.surface) })
+    v.col(i.id, ui.Box { w: .Fixed { pt: w }, style: st, gap: 6.0 }) { mut v =>
+        v.stack("top", ui.Box {}) { mut v =>
+            show_picture(mut v, l, a, "i:${i.id}", if i.is_scene() { "sparkles" } else { "film" }, w - 14.0, (w - 14.0) * 0.5625, 8.0)
+            if a.ticking { mark(mut v, l, a.ticked.any { x => x == i.id }) } else if a.is_playing(i.id) {
+                let s = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+                v.col("live", ui.Box { w: .Hug, style: s }) { mut v => ui.kit.badge(mut v, "b", "Playing", .Ok, l.m) }
+            }
+        }
+        v.col("words", ui.Box { gap: 1.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+            one(mut v, "n", i.name(), w - 24.0, 13.0, ui.FACE_MEDIUM, l.t.text)
+            one(mut v, "a", about(a, i), w - 24.0, 11.5, ui.FACE_REGULAR, l.t.muted)
+        }
+        v.on_click(.Item { id: i.id.clone() })
+        v.on_right_click(.ItemMenu { id: i.id.clone() })
+        v.describe_label(i.name())
+    }
+}
+
+priv fn line(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item, w: f32) {
+    let on = if a.ticking { a.ticked.any { x => x == i.id } } else { a.focus == i.id }
+    let st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 6.0), bg: if on { .Some(l.t.border) } else { .None }, hover_bg: .Some(l.t.surface) })
+    v.row(i.id, ui.Box { style: st, gap: 12.0, align: .Center }) { mut v =>
+        show_picture(mut v, l, a, "i:${i.id}", if i.is_scene() { "sparkles" } else { "film" }, 72.0, 40.5, 5.0)
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            one(mut v, "n", i.name(), w - 210.0, 13.0, ui.FACE_MEDIUM, l.t.text)
+            one(mut v, "a", about(a, i), w - 210.0, 11.5, ui.FACE_REGULAR, l.t.muted)
+        }
+        if a.is_playing(i.id) { ui.kit.badge(mut v, "b", "Playing", .Ok, l.m) }
+        v.on_click(.Item { id: i.id.clone() })
+        v.on_right_click(.ItemMenu { id: i.id.clone() })
+        v.describe_label(i.name())
+    }
+}
+
+priv fn inspector(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item) {
+    let w = PANEL - 32.0
+    let bad = a.broken(i.id)
+    let at = a.places(i.id)
+    let st = v.style(ui.Style { bg: .Some(l.t.surface.scale_alpha(0.55)) })
+    v.scroll("inspector", ui.Box { w: .Fixed { pt: PANEL }, h: .Fill, style: st, gap: 14.0, pad: ui.Insets { left: 16.0, top: 20.0, right: 16.0, bottom: 24.0 } }) { mut v =>
+        show_picture(mut v, l, a, "I:${i.id}", if i.is_scene() { "sparkles" } else { "film" }, w, w * 0.5625, 10.0)
+        v.col("who", ui.Box { gap: 3.0 }) { mut v =>
+            long(mut v, "n", i.name(), l.head)
+            one(mut v, "a", about(a, i), w, 12.0, ui.FACE_REGULAR, l.t.muted)
+        }
+        v.row("run", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "play", if a.is_playing(i.id) { "Stop" } else { "Play" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true, disabled: bad || !a.up }, l.m, .Do { deed: .Play })
+            press(mut v, l, "preview", "Preview", .Secondary, bad || (i.is_scene() && i.preview is .None), .Do { deed: .Preview })
+            sign(mut v, l, "more", "More", "ellipsis", .Do { deed: .MoreMenu })
+        }
+        v.col("set", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("t", "Set as", l.small)
+            let choice: u64 = if at.len() == 2 { 2 } else if at.is_empty() { 3 } else if at[0] is .Desktop { 0 } else { 1 }
+            ui.kit.segments(mut v, "s", ["Desktop", "Lock Screen", "Both"], choice, w, l.m, { k => Msg.Do { deed: if k == 0 { .SetDesk } else if k == 1 { .SetLock } else { .SetBoth } } })
+        }
+        for p in pf.core.PLACES { if !(p is .Lock && a.state.same_for_both) && a.state.rotates(p) { v.row("turn${p.label()}", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("t", "${p.label()} changes by itself", .Fill, .Hug, l.small)
+            sign(mut v, l, "b", "Previous", "backward.fill", .Previous { place: p })
+            sign(mut v, l, "f", "Next", "forward.fill", .Next { place: p })
+        } } }
+        if i.scene is .Some(s) { scene_settings(mut v, l, a, s) }
+        v.col("details", ui.Box { style: l.card, gap: 8.0 }) { mut v =>
+            v.text("h", "Details", l.head)
+            fact(mut v, l, "Source", if i.workshop is .Some(_) { "Steam Workshop" } else { "Imported" })
+            if i.author is .Some(x) { fact(mut v, l, "Author", x) }
+            fact(mut v, l, "File", i.path[(i.path.rfind("/") ?? 0) + 1..i.path.len()].clone())
+            if a.weight is .Some(n) { fact(mut v, l, "Size", size_text(n)) }
+            v.row("do", ui.Box { gap: 6.0 }) { mut v =>
+                plain_press(mut v, l, "reveal", "Reveal in Finder", .Reveal)
+                press(mut v, l, "remove", "Remove…", .Danger, false, .Do { deed: .Remove })
+            }
+        }
+    }
+}
+priv fn fact(mut v: ui.View<Msg>, l: Look, name: str, value: str) {
+    v.row(name, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("n", name, .Fixed { pt: 56.0 }, .Hug, l.small)
+        one(mut v, "v", value, PANEL - 130.0, 12.0, ui.FACE_REGULAR, l.t.text)
+    }
+}
+
+priv fn scene_settings(mut v: ui.View<Msg>, l: Look, a: App, s: pf.core.SceneInfo) {
+    let o = a.state.options(a.focus)
+    v.col("scene", ui.Box { style: l.card, gap: 8.0 }) { mut v =>
+        v.text("h", "Scene settings", l.head)
+        for k in 0..s.notes.len() { v.col_ix(k, ui.Box {}) { mut v => long(mut v, "n", s.notes[k], l.small) } }
+        setting(mut v, l, "rate", "Frame rate") { mut v => menu(mut v, l, if o.fps is .Some(n) { "$n fps" } else { "Use global" }, .SceneRate) }
+        slide(mut v, l, "Resolution", .Resolution, o.render_scale, 0.25, 1.0)
+        slide(mut v, l, "Zoom", .Zoom, o.zoom, 0.5, 2.0)
+        setting(mut v, l, "fit", "Fit") { mut v => menu(mut v, l, fit_label(o.fit_mode), .FitMenu) }
+        slide(mut v, l, "Volume", .Volume, o.volume, 0.0, 1.0)
+        turn(mut v, l, "music", "Scene responds to music", o.audio_response, .Flag { what: .Music })
+        if (a.places(a.focus).any { p => p is .Lock }) { long(mut v, "loop", "On the lock screen a scene plays as a 10-second loop, made once per screen size.", l.small) }
+        if !a.knobs.is_empty() { ui.kit.divider_h(mut v, "d", l.m); v.text("p", "Properties", l.small) }
+        for k in a.knobs { knob(mut v, l, k, if o.properties.contains(k.key) { .Some(o.properties.get(k.key) ?? pf.core.Setting.Bool { v: false }) } else { k.start.clone() }) }
+        plain_press(mut v, l, "reset", "Reset", .ResetScene)
+    }
+}
+priv fn menu(mut v: ui.View<Msg>, l: Look, label: str, deed: Deed) { plain_press(mut v, l, "menu", "$label ▾", deed) }
+
+priv fn knob(mut v: ui.View<Msg>, l: Look, k: Knob, now: Option<pf.core.Setting>) {
+    let act = Msg.Press { key: k.key.clone() }
+    match k.kind {
+        .Group => long(mut v, k.key, k.label, l.head)
+        .Switch => turn(mut v, l, k.key, k.label, now is .Some(.Bool { v: true }), act)
+        .Slider { low, high } => {
+            let x = if now is .Some(.Number { v: n }) { n } else { low }
+            let key = k.key.clone()
+            v.col(k.key, ui.Box { gap: 2.0 }) { mut v =>
+                long(mut v, "l", k.label, l.body)
+                v.row("r", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.slider(mut v, "s", k.label, x.to_f32(), ui.kit.SliderSpec { min: low.to_f32(), max: high.to_f32(), width: 190.0 }, l.m, { y => Msg.Knob { key: key.clone(), value: y.to_f64() } })
+                    v.text("n", "${std.f64.round(x * 100.0) / 100.0}", l.small)
+                }
+            }
+        }
+        .Color => setting(mut v, l, k.key, k.label) { mut v =>
+            let c = if now is .Some(.Color { red, green, blue }) { ui.Color.srgb(shade(red), shade(green), shade(blue), 1.0) } else { l.t.text }
+            let st = v.style(ui.Style { radius: 5.0, bg: .Some(c), border_w: 1.0, border: .Some(l.t.border) })
+            v.button_box("c", "", .Fixed { pt: 40.0 }, .Fixed { pt: 22.0 }, st, act.clone())
+            v.describe_label(k.label)
+        }
+        .Text => setting(mut v, l, k.key, k.label) { mut v => press(mut v, l, "t", "Edit…", .Secondary, false, act.clone()) }
+        .Choice { names, values } => setting(mut v, l, k.key, k.label) { mut v =>
+            let at: u64 = 0
+            for n in 0..values.len() { if now is .Some(x) && x == values[n] { at = n } }
+            let label = cut(mut v, names[at], 110.0, ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            press(mut v, l, "m", "$label ▾", .Secondary, false, act.clone())
+        }
+    }
+}
+priv fn shade(x: f64) -> u8 { std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 255.0).to_u8() }
+
+// ---- playlists -------------------------------------------------------------------------------------------
+
+priv fn page(mut v: ui.View<Msg>, body: (mut ui.View<Msg>) -> ()) { v.scroll("page", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets.xy(EDGE, 20.0) }, body) }
+
+priv fn lists(mut v: ui.View<Msg>, l: Look, a: App) {
+    page(mut v) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            title(mut v, l, "Playlists", "Group wallpapers into playlists, then choose what each screen plays.")
+            ui.kit.button(mut v, "new", "New Playlist…", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, l.m, .Do { deed: .NewList })
+        }
+        v.col("screens", ui.Box { style: l.card, gap: 10.0 }) { mut v =>
+            v.text("h", "On your screens", l.head)
+            for p in pf.core.PLACES {
+                if p is .Lock && a.state.same_for_both { continue }
+                let name = if a.state.at(p).playlist_id is .Some(id) && a.list(id) is .Some(x) { x.name.clone() } else { "All wallpapers" }
+                setting(mut v, l, p.label(), if a.state.same_for_both { "Desktop and lock screen play" } else { "${p.label()} plays" }) { mut v => press(mut v, l, "c", "$name ▾", .Secondary, false, .Runs { place: p }) }
+            }
+            turn(mut v, l, "same", "Same wallpaper for both", a.state.same_for_both, .Flag { what: .SameForBoth })
+        }
+        if a.state.playlists.is_empty() { empty(mut v, l, "rectangle.stack", "No playlists yet", "Create one to pick wallpapers, name it, and play it on your desktop or lock screen.", "New Playlist…", .Some(.NewList)) }
+        for p in a.state.playlists {
+            v.row(p.id, ui.Box { style: l.card, gap: 14.0, align: .Center }) { mut v =>
+                for k in 0..std.num.min(p.items.len(), 3) { v.col_ix(k, ui.Box { w: .Hug }) { mut v => show_picture(mut v, l, a, "i:${p.items[k]}", "photo", 64.0, 36.0, 5.0) } }
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("n", p.name, l.head)
+                    v.text("s", list_summary(p.items.len(), p.rules), l.small)
+                }
+                press(mut v, l, "apply", "Apply ▾", .Secondary, p.items.is_empty(), .ApplyMenu { list: p.id.clone() })
+                press(mut v, l, "open", "Open", .Secondary, false, .Go { room: .List { id: p.id.clone() } })
+            }
+        }
+    }
+}
+
+priv fn one_list(mut v: ui.View<Msg>, l: Look, a: App, p: pf.core.Playlist) {
+    let r = p.rules
+    let wide = v.vp().w - SIDE - EDGE * 2.0 - 300.0
+    page(mut v) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            title(mut v, l, p.name, list_summary(p.items.len(), r))
+            plain_press(mut v, l, "rename", "Rename…", .RenameList)
+            press(mut v, l, "delete", "Delete…", .Danger, false, .Do { deed: .DeleteList })
+            press(mut v, l, "apply", "Apply ▾", .Secondary, p.items.is_empty(), .ApplyMenu { list: p.id.clone() })
+            press(mut v, l, "add", "Add Wallpapers…", .Primary, false, .Go { room: .Choose { list: p.id.clone() } })
+        }
+        v.col("playback", ui.Box { style: l.card, gap: 10.0 }) { mut v =>
+            v.text("h", "Playback", l.head)
+            turn(mut v, l, "shuffle", "Shuffle", r.shuffle, .Flag { what: .Shuffle })
+            long(mut v, "s1", "Plays every wallpaper once in random order before repeating.", l.small)
+            turn(mut v, l, "rotate", "Change automatically", r.rotate_enabled, .Flag { what: .Rotate })
+            if r.rotate_enabled { setting(mut v, l, "every", "Every") { mut v =>
+                let id = p.id.clone()
+                press(mut v, l, "less", "–", .Secondary, false, .Every { list: p.id.clone(), value: (r.interval_value - 1).to_f64() })
+                search_field(mut v, l, "n", "Number", "${r.interval_value}", 56.0, { move t => Msg.Every { list: id.clone(), value: std.num.parse_f64(t) ?? 0.0 } })
+                press(mut v, l, "plus", "+", .Secondary, false, .Every { list: p.id.clone(), value: (r.interval_value + 1).to_f64() })
+                menu(mut v, l, match r.interval_unit { .Seconds => "seconds", .Minutes => "minutes", .Hours => "hours" }, .EveryUnit)
+            } }
+            if r.rotate_enabled && r.interval_unit is .Seconds { v.text("s2", "Minimum is 5 seconds.", l.small) }
+            turn(mut v, l, "wake", "Also change on wake and login", r.change_on_wake, .Flag { what: .OnWake })
+            long(mut v, "s3", if p.items.len() < 2 { "Add at least two wallpapers for these to take effect." } else { "Moves to the next wallpaper when your Mac wakes up or you sign in." }, l.small)
+        }
+        if p.items.is_empty() { v.text("none", "This playlist is empty. Add wallpapers to it.", l.small) }
+        for k in 0..p.items.len() {
+            let .Some(i) = a.state.item(p.items[k]) else { continue }
+            let st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 6.0), hover_bg: .Some(l.t.surface) })
+            v.row(i.id, ui.Box { style: st, gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("k", "${k + 1}", .Fixed { pt: 24.0 }, .Hug, l.small)
+                show_picture(mut v, l, a, "i:${i.id}", "photo", 72.0, 40.5, 5.0)
+                v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                    one(mut v, "n", i.name(), wide, 13.0, ui.FACE_MEDIUM, l.t.text)
+                    one(mut v, "a", about(a, i), wide, 11.5, ui.FACE_REGULAR, l.t.muted)
+                }
+                sign(mut v, l, "up", "Move up", "chevron.up", .Move { list: p.id.clone(), id: i.id.clone(), up: true })
+                sign(mut v, l, "down", "Move down", "chevron.down", .Move { list: p.id.clone(), id: i.id.clone(), up: false })
+                sign(mut v, l, "more", "More", "ellipsis", .RowMenu { list: p.id.clone(), id: i.id.clone() })
+            }
+        }
+    }
+}
+
+// ---- the Workshop ----------------------------------------------------------------------------------------
+
+/// "12,431".
+fn grouped(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() { if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }; out.push(s[i..i + 1]) }
+    out
+}
+
+priv fn workshop(mut v: ui.View<Msg>, l: Look, a: App) {
+    let f = a.query.filters.clone()
+    let wide = v.vp().w - SIDE - EDGE * 2.0
+    v.col("top", ui.Box { style: l.page, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "Workshop", l.title)
+            if a.total is .Some(n) { v.text("n", if n == 1 { "1 wallpaper" } else { "${grouped(n)} wallpapers" }, l.small) }
+            v.space()
+            search_field(mut v, l, "search", "Search the Workshop or paste a link", a.typed, 260.0, { move t => Msg.Type { text: t } })
+            v.key(.Enter, ui.Mods {}, .Find)
+            press(mut v, l, "find", "Search", .Primary, a.key.is_empty() && item_id(a.typed) is .None, .Find)
+            sign(mut v, l, "saved", "Saved and recent searches", "bookmark", .Do { deed: .SavedMenu })
+            sign(mut v, l, "link", "Look up a Workshop link", "link", .Do { deed: .LookUp })
+        }
+        if !a.key.is_empty() { v.row("filters", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.segments(mut v, "kind", ["All", "Video", "Scene"], match f.kind { .All => 0, .Video => 1, .Scene => 2 }, 200.0, l.m, { k => Msg.Kind { only: if k == 1 { .Video } else if k == 2 { .Scene } else { .All } } })
+            v.col("genre", ui.Box { w: .Hug }) { mut v => menu(mut v, l, if f.genres.is_empty() { "All genres" } else if f.genres.len() == 1 { f.genres[0].clone() } else { "${f.genres.len()} genres" }, .GenreMenu) }
+            let n = f.features.len() + (if f.resolution is .Some(_) { 1u64 } else { 0u64 }) + (if f.playable_only { 1u64 } else { 0u64 }) + (if f.rating is .Everyone { 0u64 } else { 1u64 })
+            v.col("filter", ui.Box { w: .Hug }) { mut v => menu(mut v, l, if n == 0 { "Filters" } else { "Filters · $n" }, .FilterMenu) }
+            v.space()
+            v.col("sort", ui.Box { w: .Hug }) { mut v => menu(mut v, l, a.query.sort.label(), .SortMenu) }
+            if a.query.sort is .Trending { v.col("period", ui.Box { w: .Hug }) { mut v => menu(mut v, l, period_label(a.query.period), .PeriodMenu) } }
+        } }
+    }
+    if !a.can_download() && !a.finds.is_empty() { banner(mut v, l, "setup", "Finish the Steam setup to download wallpapers.", "Steam Setup", .SetUpSteam) }
+    if a.key.is_empty() { empty(mut v, l, "square.grid.2x2", "Download wallpapers from Steam", "Browsing needs a free Steam Web API key. Add one in Steam Setup, or look up a Workshop link with the link button above (⌘L). Video and scene wallpapers can play.", "Steam Setup", .Some(.SetUpSteam)); return }
+    if a.finds.is_empty() {
+        if a.loading { v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "s", 28.0, l.t.muted) } }
+        else if a.trouble is .Some(why) { empty(mut v, l, "wifi.exclamationmark", why.title(), why.message(), "Try Again", .Some(.Again)) }
+        else { empty(mut v, l, "magnifyingglass", "No wallpapers match.", "Try other words or fewer filters.", "Clear search and filters", .Some(.Plainly)) }
+        return
+    }
+    if a.trouble is .Some(why) { banner(mut v, l, "trouble", "Couldn’t refresh — showing the previous results. ${why.message()}", "Try Again", .Again) }
+    v.scroll("finds", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: EDGE, top: 2.0, right: EDGE, bottom: 24.0 } }) { mut v =>
+        finds(mut v, l, a, a.finds, wide)
+        if a.loading { ui.kit.spinner(mut v, "s", 22.0, l.t.muted) } else if !a.next.is_empty() { plain_press(mut v, l, "more", "Load More", .More) }
+    }
+}
+
+priv fn finds(mut v: ui.View<Msg>, l: Look, a: App, list: Vec<Find>, wide: f32) {
+    let columns = std.num.max(1, ((wide + GAP) / 200.0).to_u64())
+    let w = (wide - GAP * (columns - 1).to_f32()) / columns.to_f32()
+    for r in 0..(list.len() + columns - 1) / columns {
+        v.row_ix(r, ui.Box { gap: GAP }) { mut v => for k in r * columns..std.num.min(list.len(), (r + 1) * columns) { poster(mut v, l, a, list[k], w) } }
+    }
+}
+
+priv fn load_text(s: Load) -> str {
+    match s { .Waiting => "Waiting…", .SigningIn => "Signing in to Steam…", .Loading { part: .Some(p) } => "Downloading… ${percent(p)}", .Loading { .. } => "Downloading…", .Importing => "Adding to your library…", .Done => "In Library", .Failed { why } => why.title() }
+}
+priv fn owns_item(a: App, id: str) -> bool { a.state.items.any { i => i.workshop is .Some(w) && w == id } }
+
+/// The one button of an item of the Workshop: download it, stop that, or go to it.
+priv fn get_it(mut v: ui.View<Msg>, l: Look, a: App, f: Find) {
+    let state: Option<Load> = .None
+    for x in a.loads { if x.find.id == f.id { state = .Some(x.state.clone()) } }
+    if owns_item(a, f.id) { press(mut v, l, "get", "Show in Library", .Secondary, false, .ShowItem { workshop: f.id.clone() }); return }
+    if !f.playable() { v.text("get", "Can’t play here", l.small); return }
+    match state {
+        .None | .Some(.Failed { .. }) | .Some(.Done) => press(mut v, l, "get", if state is .Some(.Failed { .. }) { "Try Again" } else { "Download" }, .Primary, false, .Download { find: f.clone() })
+        .Some(s) => press(mut v, l, "get", load_text(s), .Secondary, false, .Cancel { id: f.id.clone() })
+    }
+}
+
+priv fn poster(mut v: ui.View<Msg>, l: Look, a: App, f: Find, w: f32) {
+    let st = v.style(ui.Style { radius: 12.0, pad: ui.Insets.all(6.0), hover_bg: .Some(l.t.surface) })
+    v.col(f.id, ui.Box { w: .Fixed { pt: w }, style: st, gap: 6.0 }) { mut v =>
+        v.col("open", ui.Box { gap: 6.0 }) { mut v =>
+            show_picture(mut v, l, a, "w:${f.id}", "photo", w - 12.0, (w - 12.0) * 0.5625, 8.0)
+            one(mut v, "n", f.title, w - 16.0, 13.0, ui.FACE_MEDIUM, l.t.text)
+            one(mut v, "s", kind_line(f), w - 16.0, 11.5, ui.FACE_REGULAR, l.t.muted)
+            v.on_click(.Open { find: f.clone() })
+            v.describe_label(f.title)
+        }
+        get_it(mut v, l, a, f)
+    }
+}
+priv fn kind_line(f: Find) -> str {
+    let s = match f.kind() { .Video => "Video", .Scene => "Scene", .Web => "Web", .Application => "Application", .Unknown => "Unknown type" }
+    if f.size > 0 { s = "$s · ${size_text(f.size)}" }
+    if f.subscribers > 0 { s = "$s · ${grouped(f.subscribers)} subscribers" }
+    s
+}
+
+priv fn detail(mut v: ui.View<Msg>, l: Look, a: App, f: Find) {
+    let wide = v.vp().w - SIDE - EDGE * 2.0
+    let w = std.f32.min(wide, 640.0)
+    page(mut v) { mut v =>
+        v.row("head", ui.Box { gap: 8.0 }) { mut v => plain_press(mut v, l, "back", "‹ Results", .CloseDetail); v.space(); plain_press(mut v, l, "steam", "Open on Steam", .OnSteam) }
+        show_picture(mut v, l, a, "W:${f.id}", "photo", w, w * 0.5625, 12.0)
+        title(mut v, l, f.title, kind_line(f))
+        v.row("get", ui.Box { gap: 8.0, align: .Center }) { mut v => get_it(mut v, l, a, f) }
+        let per: u64 = 6
+        for r in 0..(f.tags.len() + per - 1) / per { v.row_ix(r, ui.Box { gap: 6.0 }) { mut v => for k in r * per..std.num.min(f.tags.len(), (r + 1) * per) { press(mut v, l, f.tags[k], f.tags[k], .Secondary, false, .Tag { name: f.tags[k].clone() }) } } }
+        if !f.summary.is_empty() { v.text_box("about", f.summary, .Fixed { pt: w }, .Hug, l.body) }
+        if !a.more.is_empty() { v.text("more", "More from this creator", l.head); v.col("others", ui.Box { gap: GAP }) { mut v => finds(mut v, l, a, a.more, wide) } }
+    }
+}
+
+priv fn downloads(mut v: ui.View<Msg>, l: Look, a: App) {
+    if a.loads.is_empty() { empty(mut v, l, "arrow.down.circle", "Nothing downloading", "Wallpapers you download from the Workshop appear here with their progress.", "Browse the Workshop", .None); return }
+    let wide = v.vp().w - SIDE - EDGE * 2.0 - 330.0
+    page(mut v) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v => v.text("t", "Downloads", l.title); v.space(); plain_press(mut v, l, "clear", "Clear Finished", .ClearLoads) }
+        let waits: u64 = 0
+        for x in a.loads {
+            let text = if x.state is .Waiting { waits += 1; if waits > 1 { "Waiting · ${waits} in line" } else { "Waiting…" } } else { load_text(x.state) }
+            v.row(x.find.id, ui.Box { style: l.card, gap: 14.0, align: .Center }) { mut v =>
+                show_picture(mut v, l, a, "w:${x.find.id}", "photo", 80.0, 45.0, 6.0)
+                v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                    one(mut v, "n", x.find.title, wide, 13.0, ui.FACE_MEDIUM, l.t.text)
+                    long(mut v, "s", text, l.small)
+                    if x.state is .Loading { part: .Some(p) } { ui.kit.progress_bar(mut v, "p", p.to_f32(), 0.0, l.m) }
+                    if x.state is .Failed { why } { long(mut v, "w", why.message(), l.small) }
+                }
+                if !(x.state is .Done || x.state is .Failed { .. }) { press(mut v, l, "stop", "Cancel", .Secondary, false, .Cancel { id: x.find.id.clone() }) } else { get_it(mut v, l, a, x.find) }
+            }
+        }
+    }
+}
+
+// ---- Steam and settings ----------------------------------------------------------------------------------
+
+priv fn step(mut v: ui.View<Msg>, l: Look, key: str, done: bool, head: str, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { style: l.card, gap: 12.0 }) { mut v =>
+        v.system_symbol("s", if done { "checkmark.circle.fill" } else { "$key.circle" }, 24.0, 20.0, 1, .Color { color: if done { ui.Color.from_rgb(0x34c759, 1.0) } else { l.t.muted } })
+        v.col("c", ui.Box { gap: 8.0 }) { mut v => v.text("h", head, l.head); body(mut v) }
+    }
+}
+priv fn bar(mut v: ui.View<Msg>, l: Look, part: Option<f64>) {
+    v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if part is .Some(p) { ui.kit.progress_bar(mut v, "p", p.to_f32(), 260.0, l.m) } else { ui.kit.spinner(mut v, "p", 16.0, l.t.muted) }
+        plain_press(mut v, l, "stop", "Cancel", .StopChore)
+    }
+}
+
+priv fn steam(mut v: ui.View<Msg>, l: Look, a: App) {
+    let ready = a.tool is .Ready { .. }
+    page(mut v) { mut v =>
+        title(mut v, l, "Steam Setup", "Three steps to download Workshop wallpapers with your own Steam account.")
+        step(mut v, l, "1", ready, "Install Steam’s download tool") { mut v => match a.tool {
+            .Unknown => ui.kit.spinner(mut v, "w", 16.0, l.t.muted)
+            .Missing => {
+                long(mut v, "t", "PaperFlow downloads Steam’s official command-line tool (SteamCMD, about 3 MB) from Valve. It is used only to download wallpapers you ask for, with your own Steam account.", l.small)
+                press(mut v, l, "b", "Install Steam tools", .Primary, false, .Do { deed: .Install })
+            }
+            .Installing { what, part } => { long(mut v, "t", what, l.small); bar(mut v, l, part) }
+            .Rosetta => {
+                long(mut v, "t", "Steam’s tool is built for Intel Macs. Rosetta is Apple’s free translator that lets this Mac run it. It installs once. Installing it means accepting Apple’s Rosetta software license.", l.small)
+                press(mut v, l, "b", "Install Rosetta", .Primary, false, .Do { deed: .Rosetta })
+            }
+            .Ready { path, ours } => long(mut v, "t", if ours { "Installed." } else { "Using $path" }, l.small)
+            .Failed { title, message } => { long(mut v, "t", "$title. $message", l.small); press(mut v, l, "b", "Try Again", .Primary, false, .Do { deed: .Install }) }
+        } }
+        step(mut v, l, "2", ready && a.known, "Sign in") { mut v =>
+            if a.step is .Some(s) { signing(mut v, l, s) } else if a.known { long(mut v, "t", "Signed in as ${a.user}.", l.small); plain_press(mut v, l, "out", "Sign out", .SignOut) } else {
+                long(mut v, "t", "Use the Steam account that owns Wallpaper Engine. Your password goes straight to Valve’s tool. PaperFlow never stores it.", l.small)
+                press(mut v, l, "b", "Sign in…", .Primary, !ready || a.busy, .Do { deed: .SignIn })
+            }
+        }
+        step(mut v, l, "3", a.owned is .Yes, "Ownership") { mut v => match a.owned {
+            .Yes => long(mut v, "t", "You’re all set. Find something you like in the Workshop.", l.small)
+            .Checking => ui.kit.spinner(mut v, "w", 16.0, l.t.muted)
+            _ => {
+                long(mut v, "t", match a.owned { .No => "Steam doesn’t show Wallpaper Engine for ${a.user}. Downloads need an account that owns it.", .Unsure { why } => why.clone(), _ => "Make sure this account owns Wallpaper Engine." }, l.small)
+                press(mut v, l, "b", "Check again", .Secondary, !ready || !a.known || a.busy, .Do { deed: .Owns })
+            }
+        } }
+        shared_files(mut v, l, a)
+        v.col("more", ui.Box { style: l.card, gap: 10.0 }) { mut v =>
+            v.text("h", "Advanced", l.head)
+            setting(mut v, l, "key", if a.key.is_empty() { "Steam Web API key: none" } else { "Steam Web API key: saved" }) { mut v =>
+                plain_press(mut v, l, "get", "Get a free key", .KeyPage)
+                if a.key.is_empty() { press(mut v, l, "set", "Add key…", .Primary, false, .Do { deed: .Key }) } else { plain_press(mut v, l, "drop", "Remove", .NoKey) }
+            }
+            long(mut v, "k", "Only needed to browse and search. Stored on this Mac, in this app’s preferences.", l.small)
+            setting(mut v, l, "tool", if a.custom.is_empty() { "SteamCMD: automatic" } else { "SteamCMD: ${a.custom}" }) { mut v =>
+                plain_press(mut v, l, "choose", "Choose…", .Choose)
+                if !a.custom.is_empty() { plain_press(mut v, l, "auto", "Use automatic", .Automatic) }
+            }
+        }
+        long(mut v, "foot", "Not affiliated with Valve or Wallpaper Engine. Downloads use Valve’s own SteamCMD with your own account, for your personal use on this Mac. Workshop items belong to their creators; don’t redistribute them.", l.small)
+    }
+}
+
+priv fn signing(mut v: ui.View<Msg>, l: Look, s: Step) {
+    match s {
+        .Starting => { v.text("t", "Starting Steam’s tool…", l.small); bar(mut v, l, .None) }
+        .Working { text } => { long(mut v, "t", text, l.small); bar(mut v, l, .None) }
+        .Code { from_, wrong } => {
+            long(mut v, "t", if wrong { "That code didn’t work. Enter the newest one." } else { match from_ { .Email => "Steam sent a code to your email. Enter it here.", .Phone => "Open the Steam Mobile app and enter the current code.", .Unsure => "Steam wants a Steam Guard code. Enter the newest one you have." } }, l.body)
+            v.row("r", ui.Box { gap: 8.0 }) { mut v => press(mut v, l, "code", "Enter code…", .Primary, false, .Do { deed: .Code }); plain_press(mut v, l, "stop", "Cancel", .StopChore) }
+        }
+        .Approve => { long(mut v, "t", "Open the Steam Mobile app and approve the sign-in. This window continues by itself.", l.body); bar(mut v, l, .None) }
+        .Odd { lines } => {
+            long(mut v, "t", "PaperFlow doesn’t recognise Steam’s last message. You can sign in using Terminal instead.", l.body)
+            long(mut v, "o", lines, l.small)
+            v.row("r", ui.Box { gap: 8.0 }) { mut v => plain_press(mut v, l, "copy", "Copy Terminal command", .Terminal); plain_press(mut v, l, "stop", "Cancel", .StopChore) }
+        }
+    }
+}
+
+priv fn shared_files(mut v: ui.View<Msg>, l: Look, a: App) {
+    v.col("shared", ui.Box { style: l.card, gap: 8.0 }) { mut v =>
+        v.text("h", "Wallpaper Engine’s shared files (optional)", l.head)
+        match a.shared {
+            .Ready => { long(mut v, "t", "Installed. Scenes that need them can play.", l.small); plain_press(mut v, l, "b", "Remove…", .DropShared) }
+            .Looking => { long(mut v, "t", "Asking Steam how large they are…", l.small); bar(mut v, l, .None) }
+            .Fetching { part } => { long(mut v, "t", "Downloading…", l.small); bar(mut v, l, part) }
+            .Offer { depot } => {
+                long(mut v, "t", "Steam will download about ${size_text(depot.bytes)} of Wallpaper Engine files to your Mac, keep the shared scene files and delete the rest. Continue?", l.body)
+                press(mut v, l, "b", "Continue", .Primary, false, .Do { deed: .FetchShared })
+            }
+            _ => {
+                long(mut v, "t", if a.shared is .Failed { why } { why.clone() } else { "Some scenes need files that come with Wallpaper Engine. Without them those scenes show their preview only." }, l.small)
+                press(mut v, l, "b", "Download shared files…", .Secondary, a.busy, .Do { deed: .FindShared })
+            }
+        }
+    }
+}
+
+priv fn settings(mut v: ui.View<Msg>, l: Look, a: App) {
+    let p = a.state.power
+    page(mut v) { mut v =>
+        title(mut v, l, "Playback", "These settings apply to every wallpaper.")
+        v.col("scenes", ui.Box { style: l.card, gap: 10.0 }) { mut v =>
+            v.text("h", "Scenes", l.head)
+            setting(mut v, l, "rate", "Scene frame rate") { mut v => menu(mut v, l, "${a.state.scene_fps} fps", .GlobalRate) }
+            setting(mut v, l, "cap", "Frame rate cap") { mut v => menu(mut v, l, if p.frame_rate_cap is .Some(n) { "$n fps" } else { "None" }, .Cap) }
+            setting(mut v, l, "battery", "On battery") { mut v => menu(mut v, l, battery_label(p.battery_mode), .OnBattery) }
+            if p.battery_mode is .ReducedQuality {
+                slide(mut v, l, "Battery resolution", .BatteryResolution, p.battery_render_scale, 0.25, 1.0)
+                setting(mut v, l, "brate", "Battery frame rate") { mut v => menu(mut v, l, "${p.battery_fps} fps", .BatteryRate) }
+            }
+            turn(mut v, l, "skip", "Skip repeated frames", p.skip_repeated_frames, .Flag { what: .Skip })
+            turn(mut v, l, "change", "Update only when the scene changes", p.render_only_on_change, .Flag { what: .OnChange })
+            turn(mut v, l, "same", "Same wallpaper for both", a.state.same_for_both, .Flag { what: .SameForBoth })
+        }
+        v.col("about", ui.Box { style: l.card, gap: 10.0 }) { mut v =>
+            v.text("h", "PaperFlow ${pf.core.VERSION}", l.head)
+            long(mut v, "t", "Videos and Wallpaper Engine scenes for your desktop and lock screen. This window never plays a wallpaper; the background service does.", l.small)
+            v.row("r", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                plain_press(mut v, l, "check", "Check for Updates…", .CheckUpdate)
+                plain_press(mut v, l, "page", "Project page", .ProjectPage)
+                plain_press(mut v, l, "wall", "Wallpaper Settings", .WallpaperSettings)
+            }
+            v.text("u", a.checked, l.small)
+        }
+    }
+}

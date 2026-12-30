@@ -1,0 +1,143 @@
+/// The settings app: one window, and the threads that work for it.
+namespace pf.app
+
+enum News { Told { t: Told }, Brought { b: Brought }, Word { w: Word } }
+
+/// Pictures kept when they are no longer on the page.
+priv const KEPT: u64 = 300
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, pty.PtySys, Term, ui.WindowHost, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.service.Shell, pf.service.Tv, Desk, Wake, pf.core.Me, pf.core.Home } { run() }
+}
+
+priv fn menus() -> Vec<Entry> {
+    let on: u64 = 0x100000
+    let shift: u64 = 0x120000
+    let alt: u64 = 0x180000
+    [.Sub { title: "Wallpaper", inner: [
+        .Item { title: "Import Wallpapers…", tag: 1, key: "o", mods: on }, .Item { title: "Add Videos…", tag: 2, key: "o", mods: shift }, .Line
+        .Item { title: "Start or Stop", tag: 3, key: "\r", mods: on }, .Item { title: "Preview", tag: 10, key: "y", mods: on }, .Line
+        .Item { title: "Set as Desktop", tag: 4, key: "d", mods: alt }, .Item { title: "Set as Lock Screen", tag: 5, key: "l", mods: alt }, .Item { title: "Set as Both", tag: 6, key: "b", mods: alt }, .Line
+        .Item { title: "Look Up a Workshop Link…", tag: 11, key: "l", mods: on }, .Line
+        .Item { title: "Remove…", tag: 7, key: "\u{8}", mods: on }] }]
+}
+
+priv fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks, pf.core.Me, std.os.Libc, pty.PtySys, Term, ui.WindowHost, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.service.Shell, pf.service.Tv, Desk, Wake } {
+    let ends = [0i32, 0i32]
+    if Wake.pipe(mut ends) != 0 { return 1 }
+    let (heard, told) = (ends[0], ends[1])
+    let opened = try { std.sys.Poll.open()? }
+    let .Ok(poll) = move opened else { return 1 }
+    let woken = try { poll.waker(std.sys.WAKE_TOKEN)? }
+    let .Ok(waker) = move woken else { return 1 }
+
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    let errands: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
+    let wishes: std.sync.Channel<Wish> = std.sync.Channel.unbounded()
+    let chores: std.sync.Channel<Chore> = std.sync.Channel.unbounded()
+    let codes: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let cancel = std.sync.Atomic.new(false)
+    let given: std.sync.Channel<std.sys.Poller> = std.sync.Channel.unbounded()
+    let _ = given.send(poll)
+    let socket = pf.core.socket()
+
+    let app = App {}
+    app.start()
+    if !service_app().is_empty() { start_at_login() }
+    scope {
+        let talks = fork { if (try { given.recv()? }) is .Ok(p) { let poll = p; converse(mut poll, socket, wishes, || open_service()) { move w => let _ = news.send(.Word { w }); nudge(told, 0) } } }
+        let steams = fork { toil(chores, codes, cancel) { move t => let _ = news.send(.Told { t }); nudge(told, 0) } }
+        let first = fork { tidy_previews(); run_errands(errands) { move b => let _ = news.send(.Brought { b }); nudge(told, 0) } }
+        let second = fork { run_errands(errands) { move b => let _ = news.send(.Brought { b }); nudge(told, 0) } }
+        let third = fork { run_errands(errands) { move b => let _ = news.send(.Brought { b }); nudge(told, 0) } }
+
+        let r = ui.app.Runner.open<u8, Msg>()
+        let theme: ui.tokens.Theme = if app.dark { .Dark } else { .Light }
+        let settled = false
+        while r.next(mut app
+            { s, mut sh =>
+                sh.window_with(1, "PaperFlow", ui.app.WindowSpec { theme, capacity: 8192, kind: .Standard { initial_size: ui.Size { w: 1200.0, h: 780.0 }, min: .Some(ui.Size { w: 980.0, h: 640.0 }), toolbar: .Unified { sidebar_w: SIDE } } })
+                sh.fd(heard, .Poke)
+                if s.save_at is .Some(t) { sh.at("save", t, .Save) }
+            }
+            { _id, s, mut v => draw(s, mut v) }
+            { mut s, move m, mut _c =>
+                if m is .Poke {
+                    for code in nudges(heard) { if code != 0 { s.bar(code) } }
+                    while news.try_recv() is .Ok(n) { match n { .Told { t } => s.told(t), .Brought { b } => s.brought(b), .Word { w } => s.word(w) } }
+                } else { s.on(move m) }
+            }) {
+            if !settled && r.is_open(1) { settle(told, menus(), [.Item { title: "Check for Updates…", tag: 9 }, .Item { title: "Settings…", tag: 8, key: "," }, .Line]); settled = true }
+            let changed = pictures(mut app) { w, h, pixels =>
+                let id: Option<ui.ImageId> = .None
+                let _ = r.with_window(1) { mut win => id = .Some(win.upload_image(pixels, w, h)) }
+                id
+            }
+            for id in changed.1 { let _ = r.with_window(1) { mut win => win.release_image(id) } }
+            if changed.0 { r.invalidate(1) }
+            // Work for the threads.
+            for e in app.errands { let _ = errands.send(e.clone()) }
+            app.errands = []
+            if app.stop_chore { cancel.store(true, .Release); app.stop_chore = false }
+            if app.next_chore() is .Some(c) { let _ = chores.send(c) }
+            for c in app.codes { let _ = codes.send(std.bytes.of_str(c)) }
+            app.codes = []
+            if !app.wishes.is_empty() { for w in app.wishes { let _ = wishes.send(w.clone()) }; app.wishes = []; waker.wake() }
+        }
+        r.close()
+        app.flush()
+        for w in app.wishes { let _ = wishes.send(w.clone()) }
+        wishes.close()
+        waker.wake()
+        cancel.store(true, .Release)
+        chores.close()
+        // The last change and a stopped SteamCMD are worth waiting for; half a picture is not.
+        talks.join_ok()
+        steams.join_ok()
+        std.sys.Process.exit(0)
+        // Never reached: the program has ended.
+        first.join_ok()
+        second.join_ok()
+        third.join_ok()
+    }
+    waker.release()
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move errands)
+    std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move codes)
+    std.sync.Channel.release(move given)
+    0
+}
+
+/// Opens the service this copy holds; one that runs already is left as it is.
+priv fn open_service() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let path = service_app()
+    !path.is_empty() && (try { std.sys.Process.run_status(std.sys.Command { args: ["-g", path], ..std.sys.command("/usr/bin/open") })? }) is .Ok(_)
+}
+
+/// Puts new pictures in place and asks for those the page misses. Gives whether to draw again, and
+/// the ones to let go.
+priv fn pictures(mut a: App, upload: (u64, u64, [u8]) -> Option<ui.ImageId>) -> (bool, Vec<ui.ImageId>) {
+    let drawn = !a.fresh.is_empty()
+    let gone: Vec<ui.ImageId> = []
+    for (name, got) in a.fresh {
+        if got is .Some(p) && upload(p.w, p.h, p.pixels) is .Some(id) {
+            if a.pictures.get_cloned(name) is .Some(old) { gone.push(old) }
+            a.pictures.insert(name.clone(), id)
+        }
+    }
+    a.fresh = []
+    let need = wanted(a)
+    for (name, source, size) in need {
+        if a.asked.contains(name) { continue }
+        a.asked.insert(name.clone(), true)
+        a.errands.push(.Still { name: name.clone(), source: source.clone(), w: size.0, h: size.1 })
+    }
+    if a.pictures.len() > KEPT + need.len() {
+        let names: Vec<str> = []
+        for (name, _) in a.pictures.entries() { if !(need.any { n => n.0 == name }) { names.push(name.clone()) } }
+        for name in names { let id = a.pictures.remove(name) ?? { continue }; gone.push(id); let _ = a.asked.remove(name) ?? false }
+    }
+    (drawn, gone)
+}

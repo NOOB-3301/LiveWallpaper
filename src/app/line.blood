@@ -104,7 +104,14 @@ pub fn converse(mut poll: std.sys.Poller, path: str, wishes: std.sync.Channel<Wi
                     if fd >= 0 || a is .Do { .. } { waiting.push(a) }
                     if fd < 0 && waiting.len() > 50 { let _ = waiting.remove(0) ?? Wish.Connect }
                 }
-                .Err(e) => { if e is .Closed { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }; return }; break }
+                .Err(e) => {
+                    if !(e is .Closed) { break }
+                    if fd < 0 { return }
+                    // The last changes still go out.
+                    for a in waiting { if a is .Do { command } { let _ = post(fd, pf.core.frame("last", .Command, command.write())) } }
+                    std.sys.Net.close_quiet(std.os.from_raw(fd))
+                    return
+                }
             }
         }
     }

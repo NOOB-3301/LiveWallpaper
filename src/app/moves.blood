@@ -5,14 +5,14 @@ namespace pf.app
 @derive(Copy, Eq)
 pub enum Deed {
     Import, Movies, StartStop, SetDesk, SetLock, SetBoth, Remove, Settings, CheckUpdate, Preview
-    Pause, Mute, Play, AddMenu, Ticking, Layout, Details, Reveal, MoreMenu, Dismiss, GetUpdate
+    Pause, Mute, Play, AddMenu, Ticking, Layout, Longer, Reveal, MoreMenu, Dismiss, GetUpdate
     Connect, Restart, QuitService, ServiceMenu
     NewList, RenameList, DeleteList, AddTicked, TickAll, EveryUnit
     SortMenu, PeriodMenu, GenreMenu, FilterMenu, SavedMenu, LookUp, More, Again, CloseDetail, Plainly, OnSteam, SetUpSteam
     ClearLoads, Install, Rosetta, SignIn, SignOut, StopChore, Code, Owns, FindShared, FetchShared, DropShared, Key, NoKey, KeyPage, Choose, Automatic, Terminal
     SceneRate, FitMenu, ResetScene, GlobalRate, Cap, OnBattery, BatteryRate, WallpaperSettings, ProjectPage
 }
-priv const BAR: [Deed; 10] = [.Import, .Movies, .StartStop, .SetDesk, .SetLock, .SetBoth, .Remove, .Settings, .CheckUpdate, .Preview]
+priv const BAR: [Deed; 11] = [.Import, .Movies, .StartStop, .SetDesk, .SetLock, .SetBoth, .Remove, .Settings, .CheckUpdate, .Preview, .LookUp]
 
 @derive(Copy, Eq)
 pub enum Slide { Resolution, Zoom, Volume, BatteryResolution }
@@ -341,7 +341,7 @@ pub fn App.act(mut a: App, d: Deed) needs { std.sys.Host, pf.core.Where, pf.mac.
         .MoreMenu => item_menu(mut a, focus)
         .Ticking => { a.ticking = !a.ticking; a.ticked = [] }
         .Layout => { a.list_view = !a.list_view; retain("library.list", if a.list_view { "1" } else { "" }) }
-        .Details => a.details = !a.details
+        .Longer => a.most += 120
         .Dismiss => a.message = ""
         .Settings => a.room = .Settings
         .CheckUpdate => { a.checked = "Checking for updates…"; a.errands.push(.Update { asked: true }) }
@@ -526,6 +526,7 @@ pub fn App.on(mut a: App, move m: Msg) needs { std.sys.Host, pf.core.Where, pf.m
             let browse = room is .Workshop && a.finds.is_empty() && !a.loading
             a.room = room
             a.search = ""
+            a.most = 120
             a.ticked = []
             a.ticking = a.room is .Choose { .. }
             if browse { a.search_now(false) }
