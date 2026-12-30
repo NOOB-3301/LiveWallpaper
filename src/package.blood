@@ -3,9 +3,11 @@
 Package {
     name: "pf"
     version: "8.0.0"
-    deps: [Dep { name: "lz4", source: .Blood }, Dep { name: "pty", source: .Blood, allow_ffi: true }]
+    deps: [Dep { name: "lz4", source: .Blood }, Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
     ffi: Ffi {
         symbols: ["*"]
-        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "CoreText", "ImageIO", "JavaScriptCore", "CoreMedia", "CoreVideo", "AVFoundation", "QuartzCore", "AppKit", "CoreAudio", "IOKit"] }
+        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "CoreText", "ImageIO", "JavaScriptCore", "CoreMedia", "CoreVideo", "AVFoundation", "QuartzCore", "AppKit", "CoreAudio", "IOKit", "ServiceManagement"] }
     }
 }

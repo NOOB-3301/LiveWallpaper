@@ -1,0 +1,365 @@
+/// What the settings window borrows from macOS: dialogs, menus, dropped files, preferences and the
+/// full-screen preview. All of it belongs to the main thread.
+namespace pf.app
+
+pub extern service Desk {
+    @objc("setMessageText:") fn set_message(a: pf.mac.Id, t: pf.mac.Id);
+    @objc("setInformativeText:") fn set_about(a: pf.mac.Id, t: pf.mac.Id);
+    @objc("addButtonWithTitle:") fn add_button(a: pf.mac.Id, t: pf.mac.Id) -> pf.mac.Id;
+    @objc("setHasDestructiveAction:") fn set_dangerous(b: pf.mac.Id, on: bool);
+    @objc("setAccessoryView:") fn set_accessory(a: pf.mac.Id, v: pf.mac.Id);
+    @objc("window") fn window(a: pf.mac.Id) -> pf.mac.Id;
+    @objc("setInitialFirstResponder:") fn set_first(w: pf.mac.Id, v: pf.mac.Id);
+    @objc("runModal") fn run(a: pf.mac.Id) -> i64;
+    @objc("initWithFrame:") fn init_frame(o: pf.mac.Id, move r: pf.mac.Rect) -> pf.mac.Id;
+    @objc("stringValue") fn value(f: pf.mac.Id) -> pf.mac.Id;
+    @objc("setStringValue:") fn set_value(f: pf.mac.Id, t: pf.mac.Id);
+
+    @objc("openPanel") fn panel(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("setCanChooseDirectories:") fn set_folders(p: pf.mac.Id, on: bool);
+    @objc("setAllowsMultipleSelection:") fn set_many(p: pf.mac.Id, on: bool);
+    @objc("setMessage:") fn set_hint(p: pf.mac.Id, t: pf.mac.Id);
+    @objc("URLs") fn urls(p: pf.mac.Id) -> pf.mac.Id;
+    @objc("path") fn path(u: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("URLWithString:") fn url(class: pf.mac.Id, t: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("openURL:") fn open(workspace: pf.mac.Id, u: pf.mac.Id) -> bool;
+    @objc("selectFile:inFileViewerRootedAtPath:") fn reveal(workspace: pf.mac.Id, path: pf.mac.Id, root: pf.mac.Id) -> bool;
+
+    @objc("currentThread") fn thread(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("threadDictionary") fn notes(thread: pf.mac.Id) -> pf.mac.Id;
+    @objc("removeObjectForKey:") fn forget(d: pf.mac.Id, key: pf.mac.Id);
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn pipe(mut ends: [i32; 2]) -> i32 = "pipe"
+    @c_symbol("pf_choose") fn choose_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> ()>;
+    @c_symbol("pf_drag") fn drag_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> u64>;
+    @c_symbol("pf_drop") fn drop_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> u64>;
+    fn add_drag(c: pf.mac.Id, sel: u64, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, pf.mac.Id) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn class_of(o: pf.mac.Id) -> pf.mac.Id = "object_getClass"
+    @objc("registerForDraggedTypes:") fn take_drops(v: pf.mac.Id, types: pf.mac.Id);
+    @objc("arrayWithObject:") fn list(class: pf.mac.Id, o: pf.mac.Id) -> pf.mac.Id;
+    @objc("draggingPasteboard") fn dragged(info: pf.mac.Id) -> pf.mac.Id;
+    @objc("readObjectsForClasses:options:") fn read(board: pf.mac.Id, classes: pf.mac.Id, options: Option<pf.mac.Id>) -> Option<pf.mac.Id>;
+    @objc("generalPasteboard") fn board(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("stringForType:") fn copied(b: pf.mac.Id, kind: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("clearContents") fn clear(b: pf.mac.Id) -> i64;
+    @objc("setString:forType:") fn copy(b: pf.mac.Id, t: pf.mac.Id, kind: pf.mac.Id) -> bool;
+
+    @objc("mainMenu") fn main_menu(app: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("windows") fn windows(app: pf.mac.Id) -> pf.mac.Id;
+    @objc("activateIgnoringOtherApps:") fn activate(app: pf.mac.Id, on: bool);
+    @objc("initWithTitle:") fn menu(o: pf.mac.Id, title: pf.mac.Id) -> pf.mac.Id;
+    @objc("insertItem:atIndex:") fn insert(m: pf.mac.Id, i: pf.mac.Id, at: i64);
+    @objc("itemArray") fn items_of(m: pf.mac.Id) -> pf.mac.Id;
+    @objc("removeItem:") fn take_out(m: pf.mac.Id, i: pf.mac.Id);
+    @objc("setSubmenu:") fn set_submenu(i: pf.mac.Id, m: pf.mac.Id);
+    @objc("submenu") fn submenu(i: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setKeyEquivalentModifierMask:") fn set_mods(i: pf.mac.Id, mask: u64);
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(m: pf.mac.Id, item: Option<pf.mac.Id>, move at: pf.mac.Point, view: Option<pf.mac.Id>) -> bool;
+
+    @objc("standardUserDefaults") fn defaults(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("stringForKey:") fn text(d: pf.mac.Id, key: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("dataForKey:") fn data(d: pf.mac.Id, key: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("initWithData:encoding:") fn decode(o: pf.mac.Id, data: pf.mac.Id, encoding: u64) -> Option<pf.mac.Id>;
+
+    @objc("loginItemServiceWithIdentifier:") fn login_item(class: pf.mac.Id, id: pf.mac.Id) -> pf.mac.Id;
+    @objc("registerAndReturnError:") fn register(i: pf.mac.Id, error: u64) -> bool;
+    @objc("unregisterAndReturnError:") fn unregister(i: pf.mac.Id, error: u64) -> bool;
+
+    @objc("mainScreen") fn screen(class: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setContents:") fn set_contents(l: pf.mac.Id, image: pf.mac.Id);
+    @objc("setContentsGravity:") fn set_gravity(l: pf.mac.Id, g: pf.mac.Id);
+    @objc("initWithContentsOfFile:") fn image(o: pf.mac.Id, path: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("keyCode") fn key_code(e: pf.mac.Id) -> u16;
+    @objc("setHiddenUntilMouseMoves:") fn hide_pointer(class: pf.mac.Id, on: bool);
+}
+
+// ---- callbacks -------------------------------------------------------------------------------------------
+
+/// Notes the callbacks and the program leave each other, in the main thread's own dictionary.
+priv fn note(key: str) -> Option<pf.mac.Id> needs { pf.mac.Objc, Desk } { pf.mac.Objc.value(Desk.notes(Desk.thread(pf.mac.class(c"NSThread"))), pf.mac.word(key)) }
+priv fn leave(key: str, v: pf.mac.Id) needs { pf.mac.Objc, Desk } { pf.mac.Objc.put(Desk.notes(Desk.thread(pf.mac.class(c"NSThread"))), v, pf.mac.word(key)) }
+
+/// Wakes the window with one byte: a menu's choice, or 0 for news from a thread.
+pub fn nudge(fd: i32, byte: u8) needs { Desk } { let _ = Desk.write(fd, [byte]) }
+
+/// Choices from here on are for the menu that is open, and wake nobody.
+priv const HERE: i64 = 1000
+
+@c_fn("pf_choose")
+pub fn choose_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, sender: pf.mac.Id) {
+    provide { pf.mac.Objc, pf.mac.App, Desk } {
+        let tag = pf.mac.App.tag(sender)
+        if tag >= HERE { leave("pf.choice", pf.mac.Objc.integer(pf.mac.class(c"NSNumber"), tag - HERE)) }
+        else if note("pf.pipe") is .Some(fd) { nudge(pf.mac.App.integer(fd).to_i32(), tag.to_u8()) }
+    }
+}
+
+@c_fn("pf_drag")
+pub fn drag_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, _info: pf.mac.Id) -> u64 { 1 }
+
+/// The code of a drop; `dropped` has the files.
+pub const DROPPED: u8 = 255
+
+@c_fn("pf_drop")
+pub fn drop_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, info: pf.mac.Id) -> u64 {
+    provide { pf.mac.Objc, pf.mac.App, Desk } {
+        let .Some(urls) = Desk.read(Desk.dragged(info), Desk.list(pf.mac.class(c"NSArray"), pf.mac.class(c"NSURL")), .None) else { return 0 }
+        if pf.mac.Objc.count(urls) == 0 { return 0 }
+        leave("pf.drop", urls)
+        if note("pf.pipe") is .Some(fd) { nudge(pf.mac.App.integer(fd).to_i32(), DROPPED) }
+        1
+    }
+}
+
+priv fn paths_of(urls: pf.mac.Id) -> Vec<str> needs { pf.mac.Objc, Desk } {
+    let out: Vec<str> = []
+    for i in 0..pf.mac.Objc.count(urls) { if Desk.path(pf.mac.Objc.item(urls, i)) is .Some(p) { out.push(pf.mac.text(p)) } }
+    out
+}
+
+pub fn dropped() -> Vec<str> needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() {
+        let .Some(urls) = note("pf.drop") else { return [] }
+        let out = paths_of(urls)
+        Desk.forget(Desk.notes(Desk.thread(pf.mac.class(c"NSThread"))), pf.mac.word("pf.drop"))
+        out
+    }
+}
+
+/// The object menus call.
+priv fn chooser() -> pf.mac.Id needs { pf.mac.Objc, pf.mac.App, Desk } {
+    if note("pf.chooser") is .Some(o) { return o }
+    let kind = match pf.mac.App.class_pair(pf.mac.class(c"NSObject"), c"PaperFlowChooser", 0) {
+        .Some(c) => { let _ = pf.mac.App.add_note(c, pf.mac.App.selector(c"choose:"), Desk.choose_imp(), c"v@:@"); pf.mac.App.class_done(c); c }
+        .None => pf.mac.class(c"PaperFlowChooser")
+    }
+    let o = pf.mac.Objc.make(kind)
+    leave("pf.chooser", o)
+    o
+}
+
+// ---- menus -----------------------------------------------------------------------------------------------
+
+pub enum Entry { Line, Item { title: str, tag: i64, on: bool = false, off: bool = false, key: str = "", mods: u64 = 0x100000 }, Sub { title: str, inner: Vec<Entry> } }
+
+priv fn build(m: pf.mac.Id, entries: Vec<Entry>, base: i64) needs { pf.mac.Objc, pf.mac.App, pf.service.Shell, Desk } {
+    pf.service.Shell.set_auto(m, false)
+    let items = pf.mac.class(c"NSMenuItem")
+    for e in entries {
+        match e {
+            .Line => pf.service.Shell.add(m, pf.service.Shell.separator(items))
+            .Item { title, tag, on, off, key, mods } => {
+                let i = pf.mac.Objc.later(pf.service.Shell.item(pf.mac.Objc.alloc(items), pf.mac.word(title), pf.mac.App.selector(c"choose:"), pf.mac.word(key)))
+                pf.service.Shell.set_target(i, chooser())
+                pf.service.Shell.set_tag(i, tag + base)
+                pf.service.Shell.set_state(i, if on { 1 } else { 0 })
+                pf.service.Shell.set_enabled(i, !off)
+                if !key.is_empty() { Desk.set_mods(i, mods) }
+                pf.service.Shell.add(m, i)
+            }
+            .Sub { title, inner } => {
+                let i = pf.mac.Objc.later(pf.service.Shell.item(pf.mac.Objc.alloc(items), pf.mac.word(title), 0, pf.mac.word("")))
+                let sub = pf.mac.Objc.later(Desk.menu(pf.mac.Objc.alloc(pf.mac.class(c"NSMenu")), pf.mac.word(title)))
+                build(sub, inner, base)
+                Desk.set_submenu(i, sub)
+                pf.service.Shell.add(m, i)
+            }
+        }
+    }
+}
+
+/// Opens a menu at the pointer and gives the tag of the choice.
+pub fn pick(entries: Vec<Entry>) -> Option<i64> needs { pf.mac.Objc, pf.mac.App, pf.service.Shell, Desk } {
+    pf.mac.pooled() {
+        Desk.forget(Desk.notes(Desk.thread(pf.mac.class(c"NSThread"))), pf.mac.word("pf.choice"))
+        let m = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMenu")))
+        build(m, entries, HERE)
+        let _ = Desk.pop_up(m, .None, pf.service.Shell.mouse(pf.mac.class(c"NSEvent")), .None)
+        match note("pf.choice") { .Some(n) => .Some(pf.mac.App.integer(n)), .None => .None }
+    }
+}
+
+/// Puts our menus behind the app's own, and lets the window take files. `pipe` gets the choices.
+pub fn settle(pipe: i32, menus: Vec<Entry>, own: Vec<Entry>) needs { pf.mac.Objc, pf.mac.App, pf.service.Shell, Desk } {
+    let pool = pf.mac.Objc.pool_push()
+    leave("pf.pipe", pf.mac.Objc.integer(pf.mac.class(c"NSNumber"), pipe.to_i64()))
+    let app = pf.mac.App.shared(pf.mac.class(c"NSApplication"))
+    if Desk.main_menu(app) is .Some(bar) {
+        let holder = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMenu")))
+        build(holder, menus, 0)
+        let at: i64 = 1
+        while pf.mac.Objc.count(Desk.items_of(holder)) > 0 {
+            let i = pf.mac.Objc.later(pf.mac.Objc.retain(pf.mac.Objc.item(Desk.items_of(holder), 0)))
+            Desk.take_out(holder, i)
+            Desk.insert(bar, i, at)
+            at += 1
+        }
+        if Desk.submenu(pf.mac.Objc.item(Desk.items_of(bar), 0)) is .Some(first) {
+            let more = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMenu")))
+            build(more, own, 0)
+            let k: i64 = 0
+            while pf.mac.Objc.count(Desk.items_of(more)) > 0 {
+                let i = pf.mac.Objc.later(pf.mac.Objc.retain(pf.mac.Objc.item(Desk.items_of(more), 0)))
+                Desk.take_out(more, i)
+                Desk.insert(first, i, k)
+                k += 1
+            }
+        }
+    }
+    let all = Desk.windows(app)
+    for i in 0..pf.mac.Objc.count(all) {
+        let view = pf.mac.App.view(pf.mac.Objc.item(all, i))
+        let kind = Desk.class_of(view)
+        let _ = Desk.add_drag(kind, pf.mac.App.selector(c"draggingEntered:"), Desk.drag_imp(), c"Q@:@")
+        let _ = Desk.add_drag(kind, pf.mac.App.selector(c"performDragOperation:"), Desk.drop_imp(), c"Q@:@")
+        Desk.take_drops(view, Desk.list(pf.mac.class(c"NSArray"), pf.mac.word("public.file-url")))
+    }
+    pf.mac.Objc.pool_pop(pool)
+}
+
+// ---- dialogs ---------------------------------------------------------------------------------------------
+
+/// Shows a dialog with one or more buttons and gives the number of the pressed one. The last is the way out.
+pub fn ask(title: str, message: str, buttons: Vec<str>, danger: bool = false) -> u64 needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() {
+        let a = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSAlert")))
+        Desk.set_message(a, pf.mac.word(title))
+        Desk.set_about(a, pf.mac.word(message))
+        for i in 0..buttons.len() { let b = Desk.add_button(a, pf.mac.word(buttons[i])); if danger && i == 0 { Desk.set_dangerous(b, true) } }
+        (std.num.max(Desk.run(a), 1000) - 1000).to_u64()
+    }
+}
+
+/// Asks for a line of text; `secret` shows dots, and the system keeps other programs from reading along.
+pub fn ask_text(title: str, message: str, start: str, button: str, secret: bool = false) -> Option<str> needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() {
+        let a = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSAlert")))
+        Desk.set_message(a, pf.mac.word(title))
+        Desk.set_about(a, pf.mac.word(message))
+        let _ = Desk.add_button(a, pf.mac.word(button))
+        let _ = Desk.add_button(a, pf.mac.word("Cancel"))
+        let kind = if secret { pf.mac.class(c"NSSecureTextField") } else { pf.mac.class(c"NSTextField") }
+        let f = pf.mac.Objc.later(Desk.init_frame(pf.mac.Objc.alloc(kind), pf.mac.Rect { x: 0.0, y: 0.0, w: 260.0, h: 24.0 }))
+        Desk.set_value(f, pf.mac.word(start))
+        Desk.set_accessory(a, f)
+        Desk.set_first(Desk.window(a), f)
+        if Desk.run(a) != 1000 { return .None }
+        .Some(pf.mac.text(Desk.value(f)))
+    }
+}
+
+pub fn choose_files(hint: str, folders: bool, many: bool) -> Vec<str> needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() {
+        let p = Desk.panel(pf.mac.class(c"NSOpenPanel"))
+        Desk.set_folders(p, folders)
+        Desk.set_many(p, many)
+        Desk.set_hint(p, pf.mac.word(hint))
+        if Desk.run(p) != 1 { return [] }
+        paths_of(Desk.urls(p))
+    }
+}
+
+priv fn workspace() -> pf.mac.Id needs { pf.mac.Objc, pf.mac.App } { pf.mac.App.workspace(pf.mac.class(c"NSWorkspace")) }
+
+/// Opens a web page. Addresses come from Steam and GitHub, so nothing but https is taken.
+pub fn open_page(address: str) needs { pf.mac.Objc, pf.mac.App, Desk } {
+    if !address.starts_with("https://") { return }
+    pf.mac.pooled() { if Desk.url(pf.mac.class(c"NSURL"), pf.mac.word(address)) is .Some(u) { let _ = Desk.open(workspace(), u) } }
+}
+pub fn reveal(path: str) needs { pf.mac.Objc, pf.mac.App, Desk } { pf.mac.pooled() { let _ = Desk.reveal(workspace(), pf.mac.word(path), pf.mac.word("")) } }
+
+pub fn clipboard() -> str needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() { match Desk.copied(Desk.board(pf.mac.class(c"NSPasteboard")), pf.mac.word("public.utf8-plain-text")) { .Some(t) => pf.mac.text(t), .None => "" } }
+}
+pub fn copy_text(t: str) needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() { let b = Desk.board(pf.mac.class(c"NSPasteboard")); let _ = Desk.clear(b); let _ = Desk.copy(b, pf.mac.word(t), pf.mac.word("public.utf8-plain-text")) }
+}
+
+/// Lets the service start with the Mac. A copy that moved is registered anew.
+pub fn start_at_login() needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() {
+        let i = Desk.login_item(pf.mac.class(c"SMAppService"), pf.mac.word(pf.core.SERVICE_ID))
+        let _ = Desk.unregister(i, 0)
+        let _ = Desk.register(i, 0)
+    }
+}
+
+// ---- preferences -----------------------------------------------------------------------------------------
+
+/// A preference of the app, "" when it was never set. Lists are JSON.
+pub fn recall(key: str) -> str needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() {
+        let (d, k) = (Desk.defaults(pf.mac.class(c"NSUserDefaults")), pf.mac.word("LiveWallpaper.$key"))
+        if Desk.text(d, k) is .Some(t) { return pf.mac.text(t) }
+        // Version 7 wrote lists as data.
+        let .Some(b) = Desk.data(d, k) else { return "" }
+        match Desk.decode(pf.mac.Objc.alloc(pf.mac.class(c"NSString")), b, 4) { .Some(t) => pf.mac.text(pf.mac.Objc.later(t)), .None => "" }
+    }
+}
+pub fn retain(key: str, v: str) needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() { pf.mac.Objc.put(Desk.defaults(pf.mac.class(c"NSUserDefaults")), pf.mac.word(v), pf.mac.word("LiveWallpaper.$key")) }
+}
+
+// ---- preview ---------------------------------------------------------------------------------------------
+
+/// Shows a movie or a picture on the whole screen until a key or the mouse is pressed.
+pub fn preview(path: str, movie: bool, muted: bool) needs { pf.mac.Objc, pf.mac.App, pf.service.Tv, Desk } {
+    let pool = pf.mac.Objc.pool_push()
+    defer pf.mac.Objc.pool_pop(pool)
+    let .Some(screen) = Desk.screen(pf.mac.class(c"NSScreen")) else { return }
+    let app = pf.mac.App.shared(pf.mac.class(c"NSApplication"))
+    let r = pf.mac.App.frame(screen)
+    let w = pf.mac.App.init_window(pf.mac.Objc.alloc(pf.mac.class(c"NSWindow")), r, 0, 2, false)
+    pf.mac.App.set_released(w, false)
+    pf.mac.App.set_level(w, pf.mac.App.level(13).to_i64())
+    pf.mac.App.set_background(w, pf.mac.App.black(pf.mac.class(c"NSColor")))
+    let layer = pf.mac.Objc.make(if movie { pf.mac.class(c"AVPlayerLayer") } else { pf.mac.class(c"CALayer") })
+    let view = pf.mac.App.view(w)
+    pf.mac.App.set_layer(view, layer)
+    pf.mac.App.set_wants_layer(view, true)
+    let player: Option<pf.mac.Id> = .None
+    let looper: Option<pf.mac.Id> = .None
+    if movie {
+        let q = pf.mac.Objc.make(pf.mac.class(c"AVQueuePlayer"))
+        let item = pf.service.Tv.item(pf.mac.class(c"AVPlayerItem"), pf.mac.Objc.file_url(pf.mac.class(c"NSURL"), pf.mac.word(path)))
+        looper = .Some(pf.mac.Objc.retain(pf.service.Tv.looper(pf.mac.class(c"AVPlayerLooper"), q, item)))
+        pf.service.Tv.set_muted(q, muted)
+        pf.service.Tv.set_player(layer, .Some(q))
+        pf.service.Tv.play(q)
+        player = .Some(q)
+    } else if Desk.image(pf.mac.Objc.alloc(pf.mac.class(c"NSImage")), pf.mac.word(path)) is .Some(i) {
+        Desk.set_gravity(layer, pf.mac.word("resizeAspect"))
+        Desk.set_contents(layer, pf.mac.Objc.later(i))
+    }
+    pf.mac.App.show(w)
+    Desk.hide_pointer(pf.mac.class(c"NSCursor"), true)
+    let mode = pf.mac.word("kCFRunLoopDefaultMode")
+    loop {
+        // Mouse buttons and keys; everything else waits its turn.
+        let .Some(e) = pf.mac.App.next_event(app, 1 << 1 | 1 << 3 | 1 << 10, pf.mac.App.never(pf.mac.class(c"NSDate")), mode, true) else { break }
+        let _ = e
+        break
+    }
+    if player is .Some(q) {
+        if looper is .Some(l) { pf.service.Tv.unloop(l); pf.mac.Objc.release(l) }
+        pf.service.Tv.pause(q)
+        pf.service.Tv.set_player(layer, .None)
+        pf.mac.Objc.release(q)
+    }
+    pf.mac.App.close(w)
+    pf.mac.Objc.release(layer)
+    pf.mac.Objc.release(w)
+}
+
+test "preferences and menus work without a window" {
+    provide { pf.mac.Objc, pf.mac.App, pf.service.Shell, Desk } {
+        retain("test.word", "Grüße")
+        assert recall("test.word") == "Grüße" && recall("test.nothing") == ""
+        pf.mac.pooled() {
+            Desk.forget(Desk.defaults(pf.mac.class(c"NSUserDefaults")), pf.mac.word("LiveWallpaper.test.word"))
+            let m = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMenu")))
+            build(m, [.Item { title: "One", tag: 1 }, .Line, .Sub { title: "More", inner: [.Item { title: "Two", tag: 2, on: true }] }], HERE)
+            assert pf.mac.Objc.count(Desk.items_of(m)) == 3
+        }
+    }
+}

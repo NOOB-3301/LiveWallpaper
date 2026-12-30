@@ -1,0 +1,272 @@
+/// Everything the window shows, and the rules about it that need no window.
+namespace pf.app
+
+@derive(Eq)
+pub enum Room { All, Desk, Lock, Scenes, Lists, List { id: str }, Choose { list: str }, Workshop, Downloads, Steam, Settings }
+
+pub struct Load1 { find: Find, state: Load }
+
+/// One of a scene's own settings, from its `project.json`.
+pub struct Knob { key: str, label: str, order: i64, kind: KnobKind, start: Option<pf.core.Setting> }
+pub enum KnobKind { Group, Switch, Slider { low: f64, high: f64 }, Color, Text, Choice { names: Vec<str>, values: Vec<pf.core.Setting> } }
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Saved { name: str = "", text: str = "", sort: Sort = .Trending, period: u64 = 7, filters: Filters = Filters {} }
+
+pub struct App {
+    state: pf.core.State = pf.core.State {}
+    status: pf.core.Status = pf.core.Status {}
+    up: bool = false
+    /// What somebody should know, shown until they close it.
+    message: str = ""
+    /// When unsaved changes go to the service.
+    save_at: Option<u64> = .None
+    /// Changes went out and no status has confirmed them.
+    sent: bool = false
+
+    room: Room = .All
+    dark: bool = true
+    list_view: bool = false
+    details: bool = false
+    search: str = ""
+    focus: str = ""
+    /// Ticked wallpapers, in the order they were ticked.
+    ticked: Vec<str> = []
+    ticking: bool = false
+    knobs: Vec<Knob> = []
+    weight: Option<u64> = .None
+    /// Files that are gone.
+    lost: Vec<str> = []
+    importing: u64 = 0
+
+    query: Query = Query {}
+    typed: str = ""
+    finds: Vec<Find> = []
+    next: str = ""
+    total: Option<u64> = .None
+    serial: u64 = 0
+    loading: bool = false
+    trouble: Option<Oops> = .None
+    detail: Option<Find> = .None
+    more: Vec<Find> = []
+    saved: Vec<Saved> = []
+    recent: Vec<str> = []
+
+    loads: Vec<Load1> = []
+    busy: bool = false
+    user: str = ""
+    custom: str = ""
+    key: str = ""
+    tool: Tool = .Unknown
+    known: bool = false
+    step: Option<Step> = .None
+    owned: Owned = .Unknown
+    shared: Shared = .Unknown
+
+    /// The release that is newer than this one, and its page.
+    newer: str = ""
+    newer_page: str = ""
+    checked: str = "Checking for updates…"
+
+    /// Uploaded pictures by name, and the names that were asked for.
+    pictures: Map<str, ui.ImageId> = Map.new()
+    asked: Map<str, bool> = Map.new()
+    fresh: Vec<(str, Option<pf.mac.Bitmap>)> = []
+
+    // What the main loop hands to the threads after each turn.
+    errands: Vec<Errand> = []
+    wishes: Vec<Wish> = []
+    chores: Vec<Chore> = []
+    codes: Vec<str> = []
+    stop_chore: bool = false
+    clicked: str = ""
+    clicked_at: u64 = 0
+}
+
+pub const CARD: (u64, u64) = (400, 225)
+pub const STAGE: (u64, u64) = (960, 540)
+
+// ---- the library -----------------------------------------------------------------------------------------
+
+pub fn App.plays(a: App, p: pf.core.Place) -> Option<str> {
+    if a.status.playback is .Stopped { return .None }
+    for s in a.status.slots { if s.target == p { return s.item.clone() } }
+    .None
+}
+pub fn App.running(a: App) -> bool { !(a.status.playback is .Stopped) }
+pub fn App.is_playing(a: App, id: str) -> bool { pf.core.PLACES.any { p => a.plays(p) is .Some(x) && x == id } }
+pub fn App.places(a: App, id: str) -> Vec<pf.core.Place> { [p for p in pf.core.PLACES if a.state.chosen(id, p)] }
+pub fn App.broken(a: App, id: str) -> bool { a.lost.any { x => x == id } }
+pub fn App.list(a: App, id: str) -> Option<pf.core.Playlist> { for l in a.state.playlists { if l.id == id { return .Some(l.clone()) } }; .None }
+
+/// The wallpapers the current page shows.
+pub fn App.visible(a: App) -> Vec<pf.core.Item> {
+    let words = a.search.trim().lower()
+    let out: Vec<pf.core.Item> = []
+    let inside: Vec<str> = if a.room is .Choose { list } { match a.list(list) { .Some(l) => l.items, .None => [] } } else { [] }
+    for i in a.state.items {
+        let fits = match a.room { .Desk => a.state.chosen(i.id, .Desktop), .Lock => a.state.chosen(i.id, .Lock), .Scenes => i.is_scene(), .Choose { .. } => !(inside.any { x => x == i.id }), _ => true }
+        if fits && (words.is_empty() || i.name().lower().contains(words) || (i.author is .Some(w) && w.lower().contains(words))) { out.push(i.clone()) }
+    }
+    out
+}
+
+pub fn App.save(mut a: App, now: u64) { if a.save_at is .None { a.save_at = .Some(now + 200000000) } }
+pub fn App.flush(mut a: App) {
+    if a.save_at is .None { return }
+    a.save_at = .None
+    a.sent = true
+    a.wishes.push(.Do { command: .Commit { state: a.state.clone() } })
+}
+/// Changes that wait go first, or the service would act on old ones.
+pub fn App.order(mut a: App, c: pf.core.Command) { a.flush(); a.wishes.push(.Do { command: c.clone() }) }
+
+/// Sets the wallpaper at `places` and shows it there.
+pub fn App.assign(mut a: App, id: str, places: Vec<pf.core.Place>, now: u64) {
+    a.state.assign(id, places)
+    a.save(now)
+    if a.running() { a.order(.Start { item: .Some(id.clone()), target: if places.len() == 1 { .Some(places[0]) } else { .None } }) }
+}
+
+/// Plays it where it is set, or on the desktop when it is set nowhere.
+pub fn App.play(mut a: App, id: str, now: u64) {
+    let at = a.places(id)
+    if at.is_empty() { at = [.Desktop] }
+    a.state.assign(id, at)
+    a.save(now)
+    a.order(.Start { item: .Some(id.clone()), target: if at.len() == 1 { .Some(at[0]) } else { .None } })
+}
+
+pub fn App.add(mut a: App, items: Vec<pf.core.Item>, now: u64) -> u64 {
+    let n: u64 = 0
+    for i in items {
+        if (a.state.items.any { x => x.path == i.path }) { continue }
+        // A new download of the same item takes the old one's place, playlists and settings.
+        let found = false
+        if i.workshop is .Some(w) { for x in mut a.state.items { if x.workshop is .Some(o) && o == w { x = pf.core.Item { id: x.id.clone(), ..i.clone() }; found = true } } }
+        if !found { a.state.items.push(i.clone()) }
+        n += 1
+        if a.focus.is_empty() { a.focus = i.id.clone() }
+    }
+    if n > 0 {
+        if a.state.desktop.selected is .None && !a.state.items.is_empty() { a.state.desktop.selected = .Some(a.state.items[0].id.clone()); a.state.normalize() }
+        a.save(now)
+    }
+    n
+}
+
+pub fn App.remove(mut a: App, ids: Vec<str>, now: u64) {
+    let at: u64 = 0
+    for k in 0..a.state.items.len() { if (ids.any { x => x == a.state.items[k].id }) { at = k; break } }
+    for i in a.state.items { if (ids.any { x => x == i.id }) { a.errands.push(.Erase { item: i.clone() }) } }
+    a.state.remove(ids)
+    a.ticked = [t.clone() for t in a.ticked if !(ids.any { x => x == t })]
+    let left = a.state.items.len()
+    if (ids.any { x => x == a.focus }) { a.focus = if left == 0 { "" } else { a.state.items[std.num.min(at, left - 1)].id.clone() } }
+    if a.state.desktop.selected is .None && left > 0 { a.state.desktop.selected = .Some(a.focus.clone()) }
+    if a.state.lock.selected is .None && left > 0 { a.state.lock.selected = .Some(a.focus.clone()) }
+    a.state.normalize()
+    a.save(now)
+}
+
+pub fn App.next_list_name(a: App) -> str {
+    let n = a.state.playlists.len() + 1
+    while (a.state.playlists.any { l => l.name == "Playlist $n" }) { n += 1 }
+    "Playlist $n"
+}
+
+/// "3 wallpapers · Shuffle · every 5 minutes".
+pub fn list_summary(count: u64, r: pf.core.Rules) -> str {
+    let s = count_of(count)
+    if r.shuffle { s = "$s · Shuffle" }
+    if r.rotate_enabled {
+        let unit = match r.interval_unit { .Seconds => "second", .Minutes => "minute", .Hours => "hour" }
+        s = if r.interval_value == 1 { "$s · every 1 $unit" } else { "$s · every ${r.interval_value} ${unit}s" }
+    }
+    s
+}
+pub fn count_of(n: u64) -> str { if n == 1 { "1 wallpaper" } else { "$n wallpapers" } }
+
+pub fn App.change_options(mut a: App, now: u64, f: (mut pf.core.SceneOptions) -> ()) {
+    let o = a.state.options(a.focus)
+    f(mut o)
+    a.state.scene_options.insert(a.focus.clone(), o)
+    a.save(now)
+}
+
+// ---- a scene's own settings ------------------------------------------------------------------------------
+
+/// Labels are bits of HTML; the words are enough here.
+pub fn words_of(label: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let inside = false
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if c == 60 && !inside { out.push(label[from..i]); inside = true } else if c == 62 && inside { inside = false; from = i + 1; if !out.ends_with(" ") { out.push(" ") } }
+    }
+    if !inside { out.push(label[from..label.len()]) }
+    let plain = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("\n", " ")
+    std.text.join([w.clone() for w in plain.split(" ") if !w.is_empty()], " ")
+}
+
+priv fn setting_of(v: std.json.Value, color: bool) -> Option<pf.core.Setting> {
+    match v {
+        .Bool { value } => .Some(.Bool { v: value })
+        .Str { value } => {
+            if !color { return .Some(.String { v: value.clone() }) }
+            let c: Vec<f64> = [std.num.parse_f64(p) ?? 0.0 for p in value.trim().split(" ") if !p.is_empty()]
+            if c.len() >= 3 { .Some(.Color { red: c[0], green: c[1], blue: c[2] }) } else { .None }
+        }
+        .Number { .. } => match v.as_f64() { .Some(n) => .Some(.Number { v: n }), .None => .None }
+        _ => .None
+    }
+}
+
+pub fn read_knobs(text: str) -> Vec<Knob> {
+    let root = std.json.Value.parse(text) ?? { return [] }
+    let all = pf.scene.json.at(pf.scene.json.at(root, "general"), "properties")
+    let out: Vec<Knob> = []
+    let .Object { keys, values } = all else { return out }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let p: std.json.Value = values.get(i).clone()
+        let raw = pf.scene.json.at(p, "value")
+        let kind: KnobKind = match pf.scene.json.text(p, "type", "").lower() {
+            "group" => .Group, "bool" => .Switch, "color" => .Color, "text" | "textinput" => .Text
+            "slider" => { let low = pf.scene.json.num(p, "min", 0.0); .Slider { low, high: std.f64.max(pf.scene.json.num(p, "max", 1.0), low + 0.001) } }
+            "combo" => {
+                let names: Vec<str> = []
+                let values: Vec<pf.core.Setting> = []
+                for o in pf.scene.list(p, "options") { if setting_of(pf.scene.json.at(o, "value"), false) is .Some(v) { names.push(words_of(pf.scene.json.text(o, "label", ""))); values.push(v) } }
+                if names.is_empty() { continue }
+                .Choice { names, values }
+            }
+            _ => continue
+        }
+        let label = words_of(pf.scene.json.text(p, "text", key))
+        // Pictures and lines are only there to look at.
+        if label.is_empty() { continue }
+        let k = Knob { key: key.clone(), label, order: pf.scene.json.int(p, "order", 0), kind, start: setting_of(raw, pf.scene.json.text(p, "type", "") == "color") }
+        let at = out.len()
+        while at > 0 && (out[at - 1].order > k.order || (out[at - 1].order == k.order && out[at - 1].label > k.label)) { at -= 1 }
+        let _ = try { out.insert(at, k)? }
+    }
+    out
+}
+
+test "labels, settings of scenes and playlists" {
+    assert words_of("<b>Big</b> &amp; <i>small</i><br/><img src='x'>") == "Big & small" && words_of("<hr>") == ""
+    let k = read_knobs(r#"{"general":{"properties":{"b":{"order":2,"text":"Speed","type":"slider","min":0,"max":4,"value":2},"a":{"order":1,"text":"Tint","type":"color","value":"1 0.5 0"},"c":{"order":3,"text":"Kind","type":"combo","options":[{"label":"One","value":"1"},{"label":"Two","value":"2"}],"value":"2"},"d":{"order":0,"text":"<hr>","type":"text"}}}}"#)
+    assert k.len() == 3 && k[0].start == .Some(.Color { red: 1.0, green: 0.5, blue: 0.0 }) && k[1].start == .Some(.Number { v: 2.0 }) && k[2].kind is .Choice { .. }
+    assert list_summary(1, pf.core.Rules { shuffle: true, interval_value: 1 }) == "1 wallpaper · Shuffle · every 1 minute"
+    let a = App {}
+    assert a.add([pf.core.Item { id: "A", path: "/a.mp4" }, pf.core.Item { id: "B", path: "/b/scene.pkg", workshop: .Some("7") }, pf.core.Item { id: "C", path: "/a.mp4" }], 0) == 2
+    assert a.state.chosen("A", .Desktop) && a.state.chosen("A", .Lock) && a.focus == "A"
+    // Downloaded again: the same place in the library.
+    assert a.add([pf.core.Item { id: "D", path: "/c/scene.pkg", workshop: .Some("7") }], 0) == 1 && a.state.items.len() == 2 && a.state.items[1].id == "B" && a.state.items[1].path == "/c/scene.pkg"
+    a.play("B", 0)
+    assert a.wishes.len() == 2 && a.wishes[0] is .Do { command: .Commit { .. } } && a.state.chosen("B", .Desktop) && a.state.chosen("A", .Lock)
+    a.remove(["B"], 0)
+    assert a.focus == "A" && a.state.chosen("A", .Desktop)
+}

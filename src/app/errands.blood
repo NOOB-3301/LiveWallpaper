@@ -1,0 +1,117 @@
+/// Everything slow that is not SteamCMD's: Steam's pages, pictures, imports and the update check. A few
+/// threads share the work.
+namespace pf.app
+
+pub enum Errand {
+    /// `serial` tells the answer to the latest question from older ones.
+    Page { query: Query, key: str, cursor: str, serial: u64 }
+    Look { id: str }
+    MoreBy { creator: str, key: str }
+    /// A picture for the window: a file, a movie, or an address.
+    Still { name: str, source: str, w: u64, h: u64 }
+    Import { paths: Vec<str> }
+    Judge { items: Vec<pf.core.Item> }
+    Update { asked: bool }
+    Weigh { path: str }
+    Erase { item: pf.core.Item }
+}
+
+pub enum Brought {
+    Page { serial: u64, first: bool, page: Result<Page, Oops> }
+    Look { id: str, found: Result<Find, Oops> }
+    MoreBy { creator: str, items: Vec<Find> }
+    Still { name: str, picture: Option<pf.mac.Bitmap> }
+    Import { items: Vec<pf.core.Item>, skipped: u64, failed: Vec<str> }
+    Judge { items: Vec<pf.core.Item> }
+    Update { asked: bool, tag: str, page: str }
+    Weigh { path: str, bytes: u64 }
+}
+
+priv const STEAM: str = "https://api.steampowered.com"
+priv const RELEASE: str = "https://api.github.com/repos/NOOB-3301/LiveWallpaper/releases/latest"
+
+/// Takes errands until `list` closes.
+pub fn run_errands(list: std.sync.Channel<Errand>, say: (move Brought) -> ()) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
+    loop {
+        let .Ok(e) = try { list.recv()? } else { return }
+        match e {
+            .Page { query, key, cursor, serial } => {
+                let pairs: Vec<(str, str)> = [("key", key.clone())]
+                for (k, v) in query.pairs(cursor) { pairs.push((k.clone(), v.clone())) }
+                let page: Result<Page, Oops> = match answer("$STEAM/IPublishedFileService/QueryFiles/v1/?${form(pairs)}", .None, true) {
+                    .Ok(t) => match read_page(t) { .Some(p) => .Ok(p), .None => .Err(.Network { why: "Steam’s answer could not be read" }) }
+                    .Err(why) => .Err(why)
+                }
+                say(.Page { serial, first: cursor == "*", page })
+            }
+            .Look { id } => { let found = look_up(id); say(.Look { id: id.clone(), found }) }
+            .MoreBy { creator, key } => {
+                let pairs = [("key", key.clone()), ("steamid", creator.clone()), ("appid", STEAM_APP.clone()), ("page", "1"), ("numperpage", "13"), ("return_tags", "true"), ("return_short_description", "true"), ("return_previews", "false"), ("return_vote_data", "false"), ("return_metadata", "false")]
+                let items: Vec<Find> = match answer("$STEAM/IPublishedFileService/GetUserFiles/v1/?${form(pairs)}", .None, true) { .Ok(t) => match read_page(t) { .Some(p) => p.items, .None => [] }, .Err(_) => [] }
+                say(.MoreBy { creator, items })
+            }
+            .Still { name, source, w, h } => { let picture = picture_of(source, w, h); say(.Still { name, picture }) }
+            .Import { paths } => {
+                let items: Vec<pf.core.Item> = []
+                let failed: Vec<str> = []
+                let skipped: u64 = 0
+                for p in paths {
+                    match source_of(p) {
+                        .Movie => items.push(movie_item(p))
+                        .Other => skipped += 1
+                        _ => match add_local(p) { .Ok(i) => items.push(i), .Err(why) => failed.push("${name_of(p)}: ${why.message()}") }
+                    }
+                }
+                say(.Import { items, skipped, failed })
+            }
+            .Judge { items } => say(.Judge { items: [judge_again(i) for i in items] })
+            .Update { asked } => {
+                let v = match answer(RELEASE, .None, false) { .Ok(t) => std.json.Value.parse(t) ?? std.json.Value.Null, .Err(_) => std.json.Value.Null }
+                say(.Update { asked, tag: pf.scene.json.text(v, "tag_name", ""), page: pf.scene.json.text(v, "html_url", "") })
+            }
+            .Weigh { path } => say(.Weigh { path: path.clone(), bytes: weight(path) })
+            .Erase { item } => erase(item)
+        }
+    }
+}
+
+priv fn answer(url: str, body: Option<str>, keyed: bool) -> Result<str, Oops> needs { std.sys.Process } {
+    match fetch(url, body, .None, 8000000, 30) {
+        .Ok(a) => if a.code == 200 { .Ok(a.text) } else if keyed && (a.code == 401 || a.code == 403) { .Err(.BadKey) } else if a.code == 429 { .Err(.Slow) } else { .Err(.Network { why: "code ${a.code}" }) }
+        .Err(why) => .Err(why)
+    }
+}
+
+priv fn look_up(id: str) -> Result<Find, Oops> needs { std.sys.Process } {
+    match answer("$STEAM/ISteamRemoteStorage/GetPublishedFileDetails/v1/", .Some(form([("itemcount", "1"), ("publishedfileids[0]", id.clone())])), false) {
+        .Ok(t) => {
+            let v = std.json.Value.parse(t) ?? { return .Err(.Network { why: "Steam’s answer could not be read" }) }
+            let all = pf.scene.list(pf.scene.json.at(v, "response"), "publishedfiledetails")
+            if all.is_empty() { .Err(.NotFound) } else { read_item(all[0]) }
+        }
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Pictures from Steam are kept as files, so that they are fetched once.
+priv fn picture_of(source: str, w: u64, h: u64) -> Option<pf.mac.Bitmap> needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
+    if !source.starts_with("https://") { return pf.mac.still(source, is_movie(source), w, h) }
+    let folder = "${pf.core.Where.home()}/Library/Caches/${pf.core.APP_ID}/Previews"
+    let file = "$folder/${std.hash.xxh64(std.bytes.of_str(source), 0)}"
+    if !there(file) {
+        let _ = try { std.sys.Fs.make_dir_all(folder)? }
+        // Two threads may want the same one.
+        let part = "$file.${new_id()}"
+        let .Ok(a) = fetch(source, .None, .Some(part.clone()), 30000000, 60) else { let _ = try { std.sys.Fs.remove(part)? }; return .None }
+        if a.code != 200 || (try { std.sys.Fs.rename(part, file)? }) is .Err(_) { let _ = try { std.sys.Fs.remove(part)? }; return .None }
+    }
+    pf.mac.still(file, false, w, h)
+}
+
+/// Forgets pictures nobody has looked at for a month.
+pub fn tidy_previews() needs { std.sys.Fs, std.sys.Clock, pf.core.Where } {
+    let folder = "${pf.core.Where.home()}/Library/Caches/${pf.core.APP_ID}/Previews"
+    for n in names(folder) {
+        if (try { std.sys.Fs.stat("$folder/$n")? }) is .Ok(s) && s.modified.ns + 2592000000000000 < std.sys.Clock.wall().ns { let _ = try { std.sys.Fs.remove("$folder/$n")? } }
+    }
+}

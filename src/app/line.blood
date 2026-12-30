@@ -1,0 +1,119 @@
+/// The settings window's end of the socket to the service, on a thread of its own: it starts the service
+/// when nobody answers, and connects again when the line breaks.
+namespace pf.app
+
+pub enum Wish { Do { command: pf.core.Command }, Connect, Restart, Quit }
+
+pub enum Word {
+    /// `trouble` says why there is no line, once trying has not helped.
+    Line { up: bool, trouble: str }
+    Status { status: pf.core.Status }
+    /// The service could not do something.
+    Refused { why: str }
+}
+
+/// The service inside this app, or "" when this copy has none.
+pub fn service_app() -> str needs { std.sys.Fs, std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    let at = me.rfind("/Contents/MacOS/") ?? { return "" }
+    let path = "${me[0..at]}/Contents/Library/LoginItems/PaperFlowService.app"
+    if there(path) { path } else { "" }
+}
+
+priv const WISHES: u64 = 1
+priv const SERVICE: u64 = 2
+
+/// Works until `wishes` closes; wake `poll` after sending. `launch` opens the service and gives false when it can't.
+pub fn converse(mut poll: std.sys.Poller, path: str, wishes: std.sync.Channel<Wish>, launch: () -> bool, say: (move Word) -> ())
+    needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let fd: i32 = -1
+    let inbox: Vec<u8> = []
+    // After Quit the service is only watched for, not started.
+    let wanted = true
+    let restarting = false
+    let tries: u64 = 0
+    let next_try = std.sys.Clock.now()
+    let waiting: Vec<Wish> = []
+    let serial: u64 = 0
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        if fd < 0 && std.sys.Clock.now() >= next_try {
+            match try { std.sys.Unix.connect(path)? } {
+                .Ok(f) => {
+                    fd = std.os.into_raw(move f)
+                    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: SERVICE }, std.sys.Interest.of(.Readable)) ?? ()
+                    tries = 0
+                    wanted = true
+                    say(.Line { up: true, trouble: "" })
+                    waiting.push(.Do { command: .Status })
+                }
+                .Err(_) => {
+                    if wanted && tries == 0 && !launch() { say(.Line { up: false, trouble: "The wallpaper service is missing from this copy of the app." }); wanted = false }
+                    tries += 1
+                    if tries == 20 && wanted { say(.Line { up: false, trouble: "The wallpaper service didn’t start. Try Connect to Service, or reinstall PaperFlow." }) }
+                    next_try = std.sys.Clock.now() + (if wanted && tries < 20 { 250000000 } else { 3000000000 })
+                }
+            }
+        }
+        while fd >= 0 && !waiting.is_empty() {
+            let a = waiting.remove(0) ?? { break }
+            let c: pf.core.Command = match a { .Do { command } => command, .Restart => { restarting = true; .Quit }, .Quit => { wanted = false; .Quit }, .Connect => .Status }
+            serial += 1
+            if !post(fd, pf.core.frame("$serial", .Command, c.write())) { break }
+        }
+        events.clear()
+        let left: Option<u64> = if fd >= 0 { .None } else { .Some(if next_try > std.sys.Clock.now() { next_try - std.sys.Clock.now() } else { 0 }) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, left) ?? 0
+        for e in events {
+            if e.token.raw != SERVICE || fd < 0 { continue }
+            let f = std.os.from_raw(fd)
+            let chunk = std.bytes.Bytes.with_capacity(65536)
+            let got = try { std.sys.Net.recv_upto(f, mut chunk, 65536)? }
+            let _ = std.os.into_raw(move f)
+            let open = match got { .Ok(n) => n > 0, .Err(_) => false }
+            inbox.append_copy(chunk.view_of().to_vec())
+            while open {
+                match pf.core.unframe(mut inbox) {
+                    .More => break
+                    .Broken => open = false
+                    .Message { kind, payload, .. } => match kind {
+                        .Error => say(.Refused { why: payload })
+                        .Command => {}
+                        _ => { let s: Result<pf.core.Status, std.json.Bad> = try { std.json.decode(payload)? }; if s is .Ok(x) { say(.Status { status: x }) } }
+                    }
+                }
+            }
+            if !open {
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                std.sys.Net.close_quiet(std.os.from_raw(fd))
+                fd = -1
+                inbox.clear()
+                tries = 0
+                // A service that is asked to restart needs a moment to leave.
+                next_try = std.sys.Clock.now() + (if restarting { 1000000000 } else { 500000000 })
+                restarting = false
+                say(.Line { up: false, trouble: "" })
+            }
+        }
+        loop {
+            match wishes.try_recv() {
+                .Ok(a) => {
+                    if fd < 0 && (a is .Connect || a is .Restart || a is .Do { .. }) { wanted = true; tries = 0; next_try = std.sys.Clock.now() }
+                    if a is .Quit { wanted = false }
+                    // Without a line only the choices are kept: everything else is about a service that is not there.
+                    if fd >= 0 || a is .Do { .. } { waiting.push(a) }
+                    if fd < 0 && waiting.len() > 50 { let _ = waiting.remove(0) ?? Wish.Connect }
+                }
+                .Err(e) => { if e is .Closed { if fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)) }; return }; break }
+            }
+        }
+    }
+}
+
+/// Writes all of it; the service reads quickly, and this thread may wait.
+priv fn post(fd: i32, bytes: Vec<u8>) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r = try { std.sys.Net.send(f, bytes)? }
+    let _ = std.os.into_raw(move f)
+    r is .Ok(_)
+}

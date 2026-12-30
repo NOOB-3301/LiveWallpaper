@@ -1,0 +1,678 @@
+/// What happens when somebody presses something, or a thread brings news.
+namespace pf.app
+
+/// Choices without details; their numbers are the tags of the menu bar's items.
+@derive(Copy, Eq)
+pub enum Deed {
+    Import, Movies, StartStop, SetDesk, SetLock, SetBoth, Remove, Settings, CheckUpdate, Preview
+    Pause, Mute, Play, AddMenu, Ticking, Layout, Details, Reveal, MoreMenu, Dismiss, GetUpdate
+    Connect, Restart, QuitService, ServiceMenu
+    NewList, RenameList, DeleteList, AddTicked, TickAll, EveryUnit
+    SortMenu, PeriodMenu, GenreMenu, FilterMenu, SavedMenu, LookUp, More, Again, CloseDetail, Plainly, OnSteam, SetUpSteam
+    ClearLoads, Install, Rosetta, SignIn, SignOut, StopChore, Code, Owns, FindShared, FetchShared, DropShared, Key, NoKey, KeyPage, Choose, Automatic, Terminal
+    SceneRate, FitMenu, ResetScene, GlobalRate, Cap, OnBattery, BatteryRate, WallpaperSettings, ProjectPage
+}
+priv const BAR: [Deed; 10] = [.Import, .Movies, .StartStop, .SetDesk, .SetLock, .SetBoth, .Remove, .Settings, .CheckUpdate, .Preview]
+
+@derive(Copy, Eq)
+pub enum Slide { Resolution, Zoom, Volume, BatteryResolution }
+@derive(Copy, Eq)
+pub enum Flag { Music, Skip, OnChange, SameForBoth, Shuffle, Rotate, OnWake }
+
+pub enum Msg {
+    /// The pipe has something.
+    Poke
+    Save
+    Do { deed: Deed }
+    Go { room: Room }
+    Search { text: str }
+    Item { id: str }
+    ItemMenu { id: str }
+    Tick { id: str }
+    Next { place: pf.core.Place }
+    Previous { place: pf.core.Place }
+    /// The menu that chooses what a place runs.
+    Runs { place: pf.core.Place }
+    ApplyMenu { list: str }
+    RowMenu { list: str, id: str }
+    Move { list: str, id: str, up: bool }
+    Every { list: str, value: f64 }
+    Slide { what: Slide, value: f64 }
+    Flag { what: Flag }
+    Knob { key: str, value: f64 }
+    Press { key: str }
+    Type { text: str }
+    Find
+    Kind { only: Only }
+    Open { find: Find }
+    Tag { name: str }
+    Download { find: Find }
+    Cancel { id: str }
+    ShowItem { workshop: str }
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+pub fn App.start(mut a: App) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, Desk } {
+    a.state = pf.core.load_state()
+    a.focus = a.state.desktop.selected.clone() ?? ""
+    if a.focus.is_empty() && !a.state.items.is_empty() { a.focus = a.state.items[0].id.clone() }
+    a.list_view = recall("library.list") == "1"
+    a.user = recall("steam.username")
+    a.custom = recall("steam.steamcmdPath")
+    a.key = recall("steam.apiKey")
+    a.saved = std.json.decode<Vec<Saved>>(recall("workshop.savedSearches")) ?? []
+    a.recent = std.json.decode<Vec<str>>(recall("workshop.recentSearches")) ?? []
+    let last: Saved = std.json.decode<Saved>(recall("workshop.browse")) ?? Saved {}
+    a.query = Query { sort: last.sort, period: last.period, filters: last.filters }
+    a.dark = is_dark()
+    a.look_again()
+    a.focused()
+    let old = [i.clone() for i in a.state.items if i.scene is .Some(s) && s.analysis_revision < VERDICT]
+    if !old.is_empty() { a.errands.push(.Judge { items: old }) }
+    a.errands.push(.Update { asked: false })
+    a.chore(.Look { custom: a.custom.clone(), user: a.steam_user() })
+}
+
+priv fn is_dark() -> bool needs { pf.mac.Objc, Desk } {
+    pf.mac.pooled() { match Desk.text(Desk.defaults(pf.mac.class(c"NSUserDefaults")), pf.mac.word("AppleInterfaceStyle")) { .Some(t) => pf.mac.text(t) == "Dark", .None => false } }
+}
+
+/// The name to sign in with; "" after signing out.
+priv fn App.steam_user(a: App) -> str needs { pf.mac.Objc, Desk } { if recall("steam.signedOut").is_empty() { a.user.clone() } else { "" } }
+
+fn App.look_again(mut a: App) needs { std.sys.Fs } { a.lost = [i.id.clone() for i in a.state.items if !there(i.path)] }
+
+/// Reads what the details of the chosen wallpaper need.
+fn App.focused(mut a: App) needs { std.sys.Fs } {
+    a.knobs = []
+    a.weight = .None
+    let .Some(i) = a.state.item(a.focus) else { return }
+    a.errands.push(.Weigh { path: if i.is_scene() { i.folder() } else { i.path.clone() } })
+    if !i.is_scene() { return }
+    let folder = i.folder()
+    let file = if there("$folder/project.json") { "$folder/project.json" } else { "${std.path.parent(folder) ?? ""}/project.json" }
+    a.knobs = read_knobs(text_of(std.sys.Fs.read(file) ?? []))
+}
+
+fn App.chore(mut a: App, move c: Chore) { a.chores.push(move c) }
+
+/// Sends the next chore once the last one is done.
+pub fn App.next_chore(mut a: App) -> Option<Chore> {
+    if a.busy || a.chores.is_empty() { return .None }
+    a.busy = true
+    .Some(a.chores.remove(0) ?? { return .None })
+}
+
+fn App.tool_path(a: App) -> str { if a.tool is .Ready { path, .. } { path.clone() } else { "" } }
+pub fn App.can_download(a: App) -> bool { a.tool is .Ready { .. } && a.known }
+
+// ---- news ------------------------------------------------------------------------------------------------
+
+pub fn App.word(mut a: App, move w: Word) {
+    match move w {
+        .Line { up, trouble } => {
+            a.up = up
+            // The service went away before it kept the last change.
+            if up && a.sent { a.save_at = .Some(0); a.flush() }
+            if !up { a.status = pf.core.Status {} }
+            if !trouble.is_empty() { a.message = trouble }
+        }
+        .Status { status } => {
+            // Sound can be switched in the menu bar as well.
+            a.state.muted = status.muted
+            a.state.revision = std.num.max(a.state.revision, status.state_revision)
+            a.sent = false
+            a.status = status
+        }
+        .Refused { why } => a.message = why
+    }
+}
+
+pub fn App.told(mut a: App, move t: Told) needs { std.sys.Clock, pf.mac.Objc, Desk } {
+    match move t {
+        .Tool { state } => {
+            let was = a.tool is .Ready { .. }
+            a.tool = state
+            if a.tool is .Ready { .. } && !was && a.user.is_empty() { a.known = false }
+        }
+        .Account { known } => { a.known = known; if !known { a.owned = .Unknown } }
+        .Step { step } => a.step = .Some(step)
+        .Login { result } => {
+            a.step = .None
+            match result {
+                .In => { a.known = true; retain("steam.signedOut", ""); a.chore(.Owns { path: a.tool_path(), user: a.user.clone() }) }
+                .Failed { title, message } => { let _ = ask(title, message, ["OK"]) }
+                _ => {}
+            }
+        }
+        .Owned { state } => a.owned = state
+        .Shared { state } => a.shared = state
+        .Load { id, state } => { for l in mut a.loads { if l.find.id == id { l.state = state.clone() } } }
+        .Got { item, .. } => { let _ = a.add([item], now()) }
+        .Trouble { title, message } => { let _ = ask(title, message, ["OK"]) }
+        .Idle => a.busy = false
+    }
+}
+
+pub fn App.brought(mut a: App, move b: Brought) needs { std.sys.Host, pf.mac.Objc, pf.mac.App, Desk } {
+    match move b {
+        .Page { serial, first, page } => {
+            if serial != a.serial { return }
+            a.loading = false
+            match move page {
+                .Ok(p) => {
+                    a.trouble = .None
+                    if first { a.finds = [] }
+                    for f in p.items { if !(a.finds.any { x => x.id == f.id }) { a.finds.push(f.clone()) } }
+                    a.next = if p.items.is_empty() { "" } else { p.next.clone() }
+                    if p.total is .Some(t) { a.total = .Some(t) }
+                }
+                .Err(why) => a.trouble = .Some(why)
+            }
+        }
+        .Look { id, found } => {
+            a.loading = false
+            match move found {
+                .Ok(f) => { a.trouble = .None; a.open(f) }
+                .Err(why) => { let _ = ask(why.title(), why.message(), ["OK"]) }
+            }
+            let _ = id
+        }
+        .MoreBy { creator, items } => { if a.detail is .Some(d) && d.creator == creator { let me = d.id.clone(); a.more = [f.clone() for f in items if f.id != me && f.playable()] } }
+        .Still { name, picture } => a.fresh.push((name, move picture))
+        .Import { items, skipped, failed } => {
+            a.importing = 0
+            let n = a.add(items, now())
+            let lines = failed
+            if skipped > 0 { lines.push(if skipped == 1 { "Skipped 1 file that isn’t a wallpaper." } else { "Skipped $skipped files that aren’t wallpapers." }) }
+            if n == 0 && items.len() > 0 && lines.is_empty() { a.message = "Already in your library." }
+            if !lines.is_empty() { let _ = ask("Some wallpapers couldn’t be imported", std.text.join(lines, "\n"), ["OK"]) }
+            a.look_again()
+            a.focused()
+        }
+        .Judge { items } => {
+            for n in items { for i in mut a.state.items { if i.id == n.id { i.scene = n.scene.clone() } } }
+            a.save(now())
+        }
+        .Update { asked, tag, page } => a.updates(asked, tag, page)
+        .Weigh { path, bytes } => { if a.state.item(a.focus) is .Some(i) && i.path.starts_with(path) { a.weight = .Some(bytes) } }
+    }
+}
+
+priv fn App.updates(mut a: App, asked: bool, tag: str, page: str) needs { pf.mac.Objc, pf.mac.App, Desk } {
+    if tag.is_empty() {
+        a.checked = "Couldn’t check for updates"
+        if asked { let _ = ask("Couldn’t check for updates", "Check your internet connection and try again.", ["OK"]) }
+        return
+    }
+    if !newer(tag, pf.core.VERSION) {
+        a.checked = "PaperFlow ${pf.core.VERSION} is up to date"
+        if asked { let _ = ask("PaperFlow is up to date", "Version ${pf.core.VERSION} is the latest.", ["OK"]) }
+        return
+    }
+    a.newer = tag.replace("v", "").replace("V", "")
+    a.newer_page = page.clone()
+    if ask("A new version of PaperFlow is available", "PaperFlow ${a.newer} is out. You have ${pf.core.VERSION}.", ["Download", "Later"]) == 0 { open_page(page) }
+}
+
+// ---- actions ---------------------------------------------------------------------------------------------
+
+/// The menu bar's choices, and files dropped on the window.
+pub fn App.bar(mut a: App, code: u8) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.App, pf.service.Shell, pf.service.Tv, Desk } {
+    if code == DROPPED { a.import(dropped()) } else if code > 0 && code.to_u64() <= BAR.len() { a.act(BAR[code.to_u64() - 1]) }
+}
+
+priv fn App.import(mut a: App, paths: Vec<str>) { if !paths.is_empty() { a.importing += paths.len(); a.errands.push(.Import { paths: paths.clone() }) } }
+
+priv fn places_of(tag: i64) -> Vec<pf.core.Place> { match tag { 1 => [.Desktop], 2 => [.Lock], _ => [.Desktop, .Lock] } }
+
+priv fn remove_asking(mut a: App, ids: Vec<str>) needs { std.sys.Fs, std.sys.Clock, pf.mac.Objc, Desk } {
+    if ids.is_empty() { return }
+    let chosen = [i.clone() for i in a.state.items if (ids.any { x => x == i.id })]
+    // Movies stay where they are; only copies of ours are deleted.
+    if (chosen.any { i => i.workshop is .Some(_) || i.is_scene() }) {
+        let title = if chosen.len() == 1 { "Remove “${chosen[0].name()}” and delete its downloaded files?" } else { "Remove ${chosen.len()} wallpapers and delete the downloaded files of Workshop items?" }
+        if ask(title, "This deletes the downloaded files. You can download them again from the Workshop.", ["Remove", "Cancel"], true) != 0 { return }
+    }
+    a.remove(ids, now())
+    a.look_again()
+    a.focused()
+}
+
+priv fn add_to_list(mut a: App, list: str, ids: Vec<str>) needs { std.sys.Clock } {
+    let .Some(l) = a.list(list) else { return }
+    for id in ids { if !(l.items.any { x => x == id }) { l.items.push(id.clone()) } }
+    a.state.save_playlist(l)
+    a.save(now())
+}
+
+/// Asks for a name and gives the id of the new playlist.
+priv fn new_list(mut a: App, ids: Vec<str>) -> Option<str> needs { std.sys.Random, std.sys.Clock, pf.mac.Objc, Desk } {
+    let name = ask_text("New Playlist", "Choose its wallpapers next.", a.next_list_name(), "Create Playlist")?
+    let id = new_id()
+    a.state.save_playlist(pf.core.Playlist { id: id.clone(), name: if name.trim().is_empty() { a.next_list_name() } else { name.trim().clone() }, items: ids.clone() })
+    a.save(now())
+    .Some(id)
+}
+
+priv fn delete_list(mut a: App, id: str) needs { std.sys.Clock, pf.mac.Objc, Desk } {
+    let .Some(l) = a.list(id) else { return }
+    let runs = pf.core.PLACES.any { p => a.state.at(p).playlist_id is .Some(x) && x == id }
+    if ask("Delete “${l.name}”?", if runs { "Screens playing it go back to the whole library. Your wallpapers stay in the library." } else { "Your wallpapers stay in the library." }, ["Delete Playlist", "Cancel"], true) != 0 { return }
+    a.state.delete_playlist(id)
+    a.save(now())
+    a.room = .Lists
+}
+
+priv fn item_menu(mut a: App, id: str) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.App, pf.service.Shell, pf.service.Tv, Desk } {
+    let at = a.places(id)
+    let bad = a.broken(id)
+    let lists: Vec<Entry> = [.Item { title: a.state.playlists[k].name.clone(), tag: 100 + k.to_i64() } for k in 0..a.state.playlists.len()]
+    if !lists.is_empty() { lists.push(.Line) }
+    lists.push(.Item { title: "New Playlist…", tag: 99 })
+    let c = pick([.Item { title: "Play", tag: 7, off: bad }, .Item { title: "Preview…", tag: 4, off: bad }, .Line
+        .Item { title: "Set as Desktop", tag: 1, on: at.len() > 0 && at[0] is .Desktop }, .Item { title: "Set as Lock Screen", tag: 2, on: at.len() > 0 && at[at.len() - 1] is .Lock }, .Item { title: "Set as Both", tag: 3, on: at.len() == 2 }, .Line
+        .Sub { title: "Add to Playlist", inner: lists }, .Item { title: "Reveal in Finder", tag: 5 }, .Line, .Item { title: "Remove…", tag: 6 }]) ?? 0
+    match c {
+        1 | 2 | 3 => a.assign(id, places_of(c), now())
+        4 => show(a, id)
+        5 => { if a.state.item(id) is .Some(i) { reveal(i.path) } }
+        6 => remove_asking(mut a, [id.clone()])
+        7 => a.play(id, now())
+        99 => { let _ = new_list(mut a, [id.clone()]) }
+        0 => {}
+        _ => add_to_list(mut a, a.state.playlists[(c - 100).to_u64()].id.clone(), [id.clone()])
+    }
+}
+
+/// The preview on the whole screen; a scene shows its picture.
+priv fn show(a: App, id: str) needs { pf.mac.Objc, pf.mac.App, pf.service.Tv, Desk } {
+    let .Some(i) = a.state.item(id) else { return }
+    if i.is_scene() { if i.preview is .Some(p) { preview(p, false, true) } } else { preview(i.path, true, a.state.muted) }
+}
+
+priv fn App.search_now(mut a: App, keep: bool) needs { pf.mac.Objc, Desk } {
+    if a.key.is_empty() { return }
+    a.serial += 1
+    a.loading = true
+    if !keep { a.finds = [] }
+    a.next = ""
+    a.total = .None
+    a.trouble = .None
+    a.errands.push(.Page { query: a.query.clone(), key: a.key.clone(), cursor: "*", serial: a.serial })
+    if a.query.text.is_empty() { retain("workshop.browse", std.json.encode(Saved { sort: a.query.sort, period: a.query.period, filters: a.query.filters.clone() })) }
+    else { remember(mut a.recent, a.query.text); retain("workshop.recentSearches", std.json.encode(a.recent)) }
+}
+
+fn App.open(mut a: App, f: Find) {
+    a.room = .Workshop
+    a.detail = .Some(f.clone())
+    a.more = []
+    if !a.key.is_empty() && !f.creator.is_empty() { a.errands.push(.MoreBy { creator: f.creator.clone(), key: a.key.clone() }) }
+}
+
+priv fn ticks(names: [str], on: str -> bool, base: i64) -> Vec<Entry> { [.Item { title: names[k].clone(), tag: base + k.to_i64(), on: on(names[k]) } for k in 0..names.len()] }
+
+/// A menu of rates; `.None` when it was closed, 0 for the first entry.
+priv fn rates(first: str, list: [i64], current: i64) -> Option<i64> needs { pf.mac.Objc, pf.mac.App, pf.service.Shell, Desk } {
+    let e: Vec<Entry> = []
+    if !first.is_empty() { e.push(.Item { title: first.clone(), tag: 0, on: current == 0 }); e.push(.Line) }
+    for r in list { e.push(.Item { title: "$r fps", tag: r, on: current == r }) }
+    pick(e)
+}
+
+pub fn App.act(mut a: App, d: Deed) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.App, pf.service.Shell, pf.service.Tv, Desk } {
+    let focus = a.focus.clone()
+    match d {
+        .Import => a.import(choose_files("Choose videos, scene.pkg files or Wallpaper Engine folders.", true, true))
+        .Movies => a.import(choose_files("Choose videos (MP4, MOV or M4V).", false, true))
+        .AddMenu => match pick([.Item { title: "Import Wallpapers…", tag: 1 }, .Item { title: "Add Videos…", tag: 2 }]) { .Some(1) => a.act(.Import), .Some(2) => a.act(.Movies), _ => {} }
+        .StartStop => { if a.running() { a.order(.Stop) } else { a.order(.Start {}) } }
+        .Play => { if a.is_playing(focus) { a.order(.Stop) } else { a.play(focus, now()) } }
+        .Pause => a.order(if a.status.playback is .Paused { .Resume } else { .Pause })
+        .Mute => { a.state.muted = !a.state.muted; a.order(.SetMuted { on: a.state.muted }) }
+        .SetDesk => a.assign(focus, [.Desktop], now())
+        .SetLock => a.assign(focus, [.Lock], now())
+        .SetBoth => a.assign(focus, [.Desktop, .Lock], now())
+        .Remove => remove_asking(mut a, if a.ticked.is_empty() { [focus.clone()] } else { a.ticked.clone() })
+        .Preview => show(a, focus)
+        .Reveal => { if a.state.item(focus) is .Some(i) { reveal(i.path) } }
+        .MoreMenu => item_menu(mut a, focus)
+        .Ticking => { a.ticking = !a.ticking; a.ticked = [] }
+        .Layout => { a.list_view = !a.list_view; retain("library.list", if a.list_view { "1" } else { "" }) }
+        .Details => a.details = !a.details
+        .Dismiss => a.message = ""
+        .Settings => a.room = .Settings
+        .CheckUpdate => { a.checked = "Checking for updates…"; a.errands.push(.Update { asked: true }) }
+        .GetUpdate => open_page(a.newer_page)
+
+        .Connect => { a.message = ""; a.wishes.push(.Connect) }
+        .Restart => { a.flush(); a.wishes.push(.Restart) }
+        .QuitService => { a.flush(); a.wishes.push(.Quit) }
+        .ServiceMenu => match pick([.Item { title: "Connect to Service", tag: 1, off: a.up }, .Item { title: "Restart Service", tag: 2, off: !a.up }, .Item { title: "Quit Service", tag: 3, off: !a.up }]) { .Some(1) => a.act(.Connect), .Some(2) => a.act(.Restart), .Some(3) => a.act(.QuitService), _ => {} }
+
+        .NewList => { let ids = a.ticked.clone(); if new_list(mut a, ids) is .Some(id) { a.ticked = []; a.ticking = false; a.search = ""; a.room = if ids.is_empty() { .Choose { list: id } } else { .List { id } } } }
+        .RenameList => {
+            let .List { id } = a.room else { return }
+            let .Some(l) = a.list(id) else { return }
+            if ask_text("Rename Playlist", "", l.name, "Rename") is .Some(n) && !n.trim().is_empty() { l.name = n.trim().clone(); a.state.save_playlist(l); a.save(now()) }
+        }
+        .DeleteList => { if a.room is .List { id } { delete_list(mut a, id.clone()) } }
+        .TickAll => { let all = [i.id.clone() for i in a.visible()]; a.ticked = if a.ticked.len() == all.len() { [] } else { all } }
+        .AddTicked => {
+            let ids = a.ticked.clone()
+            if a.room is .Choose { list } { let to = list.clone(); add_to_list(mut a, to.clone(), ids); a.ticked = []; a.search = ""; a.room = .List { id: to }; return }
+            let e: Vec<Entry> = [.Item { title: a.state.playlists[k].name.clone(), tag: 100 + k.to_i64() } for k in 0..a.state.playlists.len()]
+            if !e.is_empty() { e.push(.Line) }
+            e.push(.Item { title: "New Playlist…", tag: 99 })
+            match pick(e) { .None => {}, .Some(99) => a.act(.NewList), .Some(c) => { add_to_list(mut a, a.state.playlists[(c - 100).to_u64()].id.clone(), ids); a.act(.Ticking) } }
+        }
+        .EveryUnit => {
+            let .List { id } = a.room else { return }
+            let .Some(l) = a.list(id) else { return }
+            let u = l.rules.interval_unit
+            let c = pick([.Item { title: "Seconds", tag: 1, on: u is .Seconds }, .Item { title: "Minutes", tag: 2, on: u is .Minutes }, .Item { title: "Hours", tag: 3, on: u is .Hours }]) ?? { return }
+            l.rules.interval_unit = match c { 1 => .Seconds, 2 => .Minutes, _ => .Hours }
+            if c == 1 { l.rules.interval_value = std.num.max(l.rules.interval_value, 5) }
+            a.state.save_playlist(l)
+            a.save(now())
+        }
+
+        .SortMenu => { let labels = [s.label() for s in SORTS]; let k = pick(ticks(labels, { x => x == a.query.sort.label() }, 0)) ?? { return }; a.query.sort = SORTS[k.to_u64()]; a.search_now(true) }
+        .PeriodMenu => { let labels = [period_label(p) for p in PERIODS]; let k = pick(ticks(labels, { x => x == period_label(a.query.period) }, 0)) ?? { return }; a.query.period = PERIODS[k.to_u64()]; a.search_now(true) }
+        .GenreMenu => {
+            let e: Vec<Entry> = [.Item { title: "All genres", tag: 0, on: a.query.filters.genres.is_empty() }, .Line]
+            for x in ticks(GENRES, { g => a.query.filters.genres.any { y => y == g } }, 1) { e.push(x.clone()) }
+            let k = pick(e) ?? { return }
+            if k == 0 { a.query.filters.genres = [] } else { flip(mut a.query.filters.genres, GENRES[(k - 1).to_u64()]) }
+            a.search_now(true)
+        }
+        .FilterMenu => {
+            let f = a.query.filters.clone()
+            let e: Vec<Entry> = [.Item { title: "Playable only", tag: 1, on: f.playable_only }, .Line]
+            for x in ticks(["Everyone", "Up to Questionable", "Everything"], { r => r == f.rating.label() }, 10) { e.push(x.clone()) }
+            e.push(.Line)
+            for x in ticks(FEATURES, { g => f.features.any { y => y == g } }, 20) { e.push(x.clone()) }
+            e.push(.Line)
+            let sizes: Vec<Entry> = [.Item { title: "Any resolution", tag: 2, on: f.resolution is .None }, .Line]
+            for x in ticks(RESOLUTIONS, { r => f.resolution is .Some(y) && y == r }, 50) { sizes.push(x.clone()) }
+            e.push(.Sub { title: "Resolution", inner: sizes })
+            e.push(.Line)
+            e.push(.Item { title: "Reset filters", tag: 3 })
+            let k = pick(e) ?? { return }
+            match k {
+                1 => a.query.filters.playable_only = !f.playable_only
+                2 => a.query.filters.resolution = .None
+                3 => a.query.filters = Filters {}
+                10 => a.query.filters.rating = .Everyone
+                11 => a.query.filters.rating = .Questionable
+                12 => a.query.filters.rating = .Mature
+                _ => if k >= 50 { a.query.filters.resolution = .Some(RESOLUTIONS[(k - 50).to_u64()].clone()) } else { flip(mut a.query.filters.features, FEATURES[(k - 20).to_u64()]) }
+            }
+            a.search_now(true)
+        }
+        .SavedMenu => {
+            let e: Vec<Entry> = [.Item { title: a.saved[k].name.clone(), tag: 100 + k.to_i64() } for k in 0..a.saved.len()]
+            if !e.is_empty() { e.push(.Line) }
+            e.push(.Item { title: "Save current search…", tag: 1 })
+            if !a.saved.is_empty() { e.push(.Sub { title: "Remove a saved search", inner: [.Item { title: a.saved[k].name.clone(), tag: 1000 + k.to_i64() } for k in 0..a.saved.len()] }) }
+            if !a.recent.is_empty() {
+                e.push(.Line)
+                for k in 0..a.recent.len() { e.push(.Item { title: a.recent[k].clone(), tag: 2000 + k.to_i64() }) }
+                e.push(.Item { title: "Clear recent searches", tag: 2 })
+            }
+            let c = pick(e) ?? { return }
+            if c == 1 {
+                let title = if a.query.text.is_empty() { a.query.sort.label() } else { a.query.text.clone() }
+                let name = ask_text("Save this search", "It keeps the words, the order and the filters.", title, "Save") ?? { return }
+                a.saved.push(Saved { name, text: a.query.text.clone(), sort: a.query.sort, period: a.query.period, filters: a.query.filters.clone() })
+                retain("workshop.savedSearches", std.json.encode(a.saved))
+            } else if c == 2 { a.recent = []; retain("workshop.recentSearches", "[]") }
+            else if c >= 2000 { a.typed = a.recent[(c - 2000).to_u64()].clone(); a.query.text = a.typed.clone(); a.search_now(false) }
+            else if c >= 1000 { let _ = try { a.saved.remove((c - 1000).to_u64())? }; retain("workshop.savedSearches", std.json.encode(a.saved)) }
+            else { let s = a.saved[(c - 100).to_u64()].clone(); a.typed = s.text.clone(); a.query = Query { text: s.text, sort: s.sort, period: s.period, filters: s.filters }; a.search_now(false) }
+        }
+        .LookUp => {
+            let start = clipboard()
+            if item_id(start) is .None { start = "" }
+            let t = ask_text("Look up a Workshop item", "Paste a link from the Steam Workshop or an item number.", start.trim().clone(), "Look Up") ?? { return }
+            match item_id(t) { .Some(id) => { a.loading = true; a.errands.push(.Look { id }) }, .None => { let _ = ask(Oops.BadLink.title(), Oops.BadLink.message(), ["OK"]) } }
+        }
+        .More => { if !a.loading && !a.next.is_empty() { a.loading = true; a.trouble = .None; a.errands.push(.Page { query: a.query.clone(), key: a.key.clone(), cursor: a.next.clone(), serial: a.serial }) } }
+        .Again => { if a.next.is_empty() { a.search_now(true) } else { a.act(.More) } }
+        .Plainly => { a.typed = ""; a.query.text = ""; a.query.filters = Filters {}; a.search_now(false) }
+        .CloseDetail => a.detail = .None
+        .OnSteam => { if a.detail is .Some(f) { open_page("https://steamcommunity.com/sharedfiles/filedetails/?id=${f.id}") } }
+        .SetUpSteam => a.room = .Steam
+        .ClearLoads => a.loads = [Load1 { find: l.find.clone(), state: l.state.clone() } for l in a.loads if !(l.state is .Done)]
+
+        .Install => a.chore(.Install)
+        .Rosetta => a.chore(.Rosetta)
+        .SignIn => {
+            let user = ask_text("Sign in to Steam", "The account name of the Steam account that owns Wallpaper Engine.", a.user.clone(), "Continue") ?? { return }
+            if !good_name(user.trim()) { let _ = ask("That isn’t an account name", "Use the account name you sign in to Steam with, not your email address.", ["OK"]); return }
+            a.user = user.trim().clone()
+            retain("steam.username", a.user)
+            let password = ask_text("Password for ${a.user}", "Your password goes straight to Valve’s tool and is never stored.", "", "Sign in", true) ?? { return }
+            if password.is_empty() { return }
+            a.step = .Some(.Starting)
+            a.chore(.SignIn { path: a.tool_path(), user: a.user.clone(), password })
+        }
+        .Code => {
+            let t = ask_text("Steam Guard code", "Enter the newest one you have.", "", "Continue") ?? { return }
+            if !t.trim().is_empty() { a.codes.push(t.trim().clone()); a.step = .Some(.Working { text: "Signing in…" }) }
+        }
+        .Terminal => { copy_text("HOME='${steam_home().replace("'", "'\\''")}' '${a.tool_path().replace("'", "'\\''")}' +login ${a.user}"); let _ = ask("Copied", "Paste the command in Terminal, sign in there, then come back and press Check again.", ["OK"]) }
+        .SignOut => { retain("steam.signedOut", "1"); a.chore(.SignOut { path: a.tool_path() }) }
+        .StopChore => a.stop_chore = true
+        .Owns => { a.owned = .Checking; a.chore(.Look { custom: a.custom.clone(), user: a.steam_user() }); a.chore(.Owns { path: a.tool_path(), user: a.user.clone() }) }
+        .FindShared => {
+            if !(a.tool is .Ready { .. }) { a.shared = .Failed { why: "Install Steam’s command-line tool first (step 1)." } }
+            else if !a.known { a.shared = .Failed { why: "Sign in to Steam first (step 2)." } }
+            else { a.shared = .Looking; a.chore(.FindShared { path: a.tool_path(), user: a.user.clone() }) }
+        }
+        .FetchShared => { if a.shared is .Offer { depot } { a.shared = .Fetching { part: .None }; a.chore(.FetchShared { path: a.tool_path(), user: a.user.clone(), depot }) } }
+        .DropShared => {
+            if ask("Remove the shared files?", "Scenes that need them will show their preview only.", ["Remove", "Cancel"], true) != 0 { return }
+            let _ = try { std.sys.Fs.remove_tree(pf.core.assets())? }
+            a.shared = .Missing
+        }
+        .Key => { let t = ask_text("Steam Web API key", "Only needed to browse and search. Stored on this Mac, in this app’s preferences.", "", "Save", true) ?? { return }; if !t.trim().is_empty() { a.key = t.trim().clone(); retain("steam.apiKey", a.key); a.search_now(false) } }
+        .NoKey => { a.key = ""; retain("steam.apiKey", ""); a.finds = []; a.next = "" }
+        .KeyPage => open_page("https://steamcommunity.com/dev/apikey")
+        .Choose => { let p = choose_files("Choose the steamcmd program.", false, false); if !p.is_empty() { a.custom = p[0].clone(); retain("steam.steamcmdPath", a.custom); a.chore(.Look { custom: a.custom.clone(), user: a.steam_user() }) } }
+        .Automatic => { a.custom = ""; retain("steam.steamcmdPath", ""); a.chore(.Look { custom: "", user: a.steam_user() }) }
+
+        .SceneRate => { let r = rates("Use global", [20, 24, 30, 45, 60], a.state.options(focus).fps ?? 0) ?? { return }; a.change_options(now()) { mut o => o.fps = if r == 0 { .None } else { .Some(r) } } }
+        .FitMenu => {
+            let f = a.state.options(focus).fit_mode
+            let k = pick(ticks([fit_label(m) for m in FITS], { x => x == fit_label(f) }, 0)) ?? { return }
+            a.change_options(now()) { mut o => o.fit_mode = FITS[k.to_u64()] }
+        }
+        .ResetScene => {
+            // A value left out would keep its old one in the running scene.
+            let old = a.state.options(focus).properties
+            let fresh = pf.core.SceneOptions {}
+            for k in a.knobs { if old.contains(k.key) && k.start is .Some(v) { fresh.properties.insert(k.key.clone(), v.clone()) } }
+            a.state.scene_options.insert(focus.clone(), fresh)
+            a.save(now())
+        }
+        .GlobalRate => { let r = rates("", [20, 24, 30, 45, 60], a.state.scene_fps) ?? { return }; a.state.scene_fps = r; a.save(now()) }
+        .Cap => { let r = rates("None", [30, 45, 60, 120], a.state.power.frame_rate_cap ?? 0) ?? { return }; a.state.power.frame_rate_cap = if r == 0 { .None } else { .Some(r) }; a.save(now()) }
+        .BatteryRate => { let r = rates("", [15, 20, 24, 30], a.state.power.battery_fps) ?? { return }; a.state.power.battery_fps = r; a.save(now()) }
+        .OnBattery => {
+            let m = a.state.power.battery_mode
+            let k = pick(ticks([battery_label(x) for x in BATTERY], { x => x == battery_label(m) }, 0)) ?? { return }
+            a.state.power.battery_mode = BATTERY[k.to_u64()]
+            a.save(now())
+        }
+        .ProjectPage => open_page("https://github.com/NOOB-3301/LiveWallpaper")
+        .WallpaperSettings => { let _ = try { std.sys.Process.run_status(std.sys.Command { args: ["x-apple.systempreferences:com.apple.Wallpaper-Settings.extension"], ..std.sys.command("/usr/bin/open") })? } }
+    }
+}
+
+pub const FITS: [pf.core.FitMode; 5] = [.MatchBlurred, .Fill, .Fit, .Stretch, .None]
+pub fn fit_label(f: pf.core.FitMode) -> str { match f { .MatchBlurred => "Match, blurred edges", .Fill => "Fill", .Fit => "Fit", .Stretch => "Stretch", .None => "Original size" } }
+pub const BATTERY: [pf.core.BatteryMode; 3] = [.KeepRunning, .ReducedQuality, .Pause]
+pub fn battery_label(m: pf.core.BatteryMode) -> str { match m { .KeepRunning => "Keep running", .ReducedQuality => "Reduce quality", .Pause => "Pause" } }
+
+pub fn App.on(mut a: App, move m: Msg) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.App, pf.service.Shell, pf.service.Tv, Desk } {
+    match move m {
+        .Poke => {}
+        .Save => a.flush()
+        .Do { deed } => a.act(deed)
+        .Go { room } => {
+            let browse = room is .Workshop && a.finds.is_empty() && !a.loading
+            a.room = room
+            a.search = ""
+            a.ticked = []
+            a.ticking = a.room is .Choose { .. }
+            if browse { a.search_now(false) }
+            if a.room is .Steam && !a.busy { a.chore(.Look { custom: a.custom.clone(), user: a.steam_user() }) }
+        }
+        .Search { text } => a.search = text
+        .Item { id } => {
+            if a.ticking { flip_tick(mut a.ticked, id); return }
+            // The second click of two plays it.
+            let t = now()
+            if a.clicked == id && t - a.clicked_at < 400000000 { a.clicked = ""; if !a.broken(id) { a.play(id, t) }; return }
+            a.clicked = id.clone()
+            a.clicked_at = t
+            if a.focus != id { a.focus = id; a.focused() }
+        }
+        .ItemMenu { id } => { if a.focus != id { a.focus = id.clone(); a.focused() }; item_menu(mut a, id) }
+        .Tick { id } => { a.ticking = true; flip_tick(mut a.ticked, id) }
+        .Next { place } => a.order(.Next { target: .Some(place) })
+        .Previous { place } => a.order(.Previous { target: .Some(place) })
+        .Runs { place } => {
+            let current = a.state.at(place).playlist_id
+            let e: Vec<Entry> = [.Item { title: "All wallpapers", tag: 1, on: current is .None }]
+            if !a.state.playlists.is_empty() { e.push(.Line) }
+            for k in 0..a.state.playlists.len() { let l = a.state.playlists[k].clone(); e.push(.Item { title: l.name.clone(), tag: 100 + k.to_i64(), on: current is .Some(x) && x == l.id }) }
+            let c = pick(e) ?? { return }
+            // While both show the same, a change is for both.
+            let at: Vec<pf.core.Place> = if a.state.same_for_both { [.Desktop, .Lock] } else { [place] }
+            a.state.apply_playlist(if c == 1 { .None } else { .Some(a.state.playlists[(c - 100).to_u64()].id.clone()) }, at)
+            a.save(now())
+        }
+        .ApplyMenu { list } => { let c = pick([.Item { title: "Desktop", tag: 1 }, .Item { title: "Lock Screen", tag: 2 }, .Item { title: "Desktop & Lock Screen", tag: 3 }]) ?? { return }; a.state.apply_playlist(.Some(list), places_of(c)); a.save(now()) }
+        .RowMenu { list, id } => {
+            let c = pick([.Item { title: "Play Now", tag: 1 }, .Item { title: "Move to Top", tag: 2 }, .Item { title: "Move to Bottom", tag: 3 }, .Line, .Item { title: "Remove from Playlist", tag: 4 }]) ?? { return }
+            let .Some(l) = a.list(list) else { return }
+            if c == 1 { for p in pf.core.PLACES { if a.state.at(p).playlist_id is .Some(x) && x == list { a.order(.Start { item: .Some(id.clone()), target: .Some(p) }) } }; return }
+            let rest = [x.clone() for x in l.items if x != id]
+            if c == 2 { let all: Vec<str> = [id.clone()]; for x in rest { all.push(x.clone()) }; rest = all }
+            if c == 3 { rest.push(id.clone()) }
+            l.items = rest
+            a.state.save_playlist(l)
+            a.save(now())
+        }
+        .Move { list, id, up } => {
+            let .Some(l) = a.list(list) else { return }
+            for k in 0..l.items.len() {
+                if l.items[k] != id { continue }
+                let to = if up { std.num.max(k, 1) - 1 } else { std.num.min(k + 1, l.items.len() - 1) }
+                let other = l.items[to].clone()
+                l.items[to] = id.clone()
+                l.items[k] = other
+                break
+            }
+            a.state.save_playlist(l)
+            a.save(now())
+        }
+        .Every { list, value } => { let .Some(l) = a.list(list) else { return }; l.rules.interval_value = std.num.clamp(std.f64.round(value).to_i64(), if l.rules.interval_unit is .Seconds { 5 } else { 1 }, 999); a.state.save_playlist(l); a.save(now()) }
+        .Slide { what, value } => match what {
+            .Resolution => a.change_options(now()) { mut o => o.render_scale = value }
+            .Zoom => a.change_options(now()) { mut o => o.zoom = value }
+            .Volume => a.change_options(now()) { mut o => o.volume = value }
+            .BatteryResolution => { a.state.power.battery_render_scale = value; a.save(now()) }
+        }
+        .Flag { what } => {
+            match what {
+                .Music => { a.change_options(now()) { mut o => o.audio_response = !o.audio_response }; return }
+                .Skip => a.state.power.skip_repeated_frames = !a.state.power.skip_repeated_frames
+                .OnChange => a.state.power.render_only_on_change = !a.state.power.render_only_on_change
+                .SameForBoth => { a.state.same_for_both = !a.state.same_for_both; a.state.normalize() }
+                _ => {
+                    let .List { id } = a.room else { return }
+                    let .Some(l) = a.list(id) else { return }
+                    match what { .Shuffle => l.rules.shuffle = !l.rules.shuffle, .Rotate => l.rules.rotate_enabled = !l.rules.rotate_enabled, _ => l.rules.change_on_wake = !l.rules.change_on_wake }
+                    a.state.save_playlist(l)
+                }
+            }
+            a.save(now())
+        }
+        .Knob { key, value } => a.change_options(now()) { mut o => { let _ = o.properties.insert(key.clone(), .Number { v: value }) } }
+        .Press { key } => {
+            for k in a.knobs {
+                if k.key != key { continue }
+                let current: Option<pf.core.Setting> = if a.state.options(a.focus).properties.contains(key) { .Some(a.state.options(a.focus).properties.get(key) ?? pf.core.Setting.Bool { v: false }) } else { k.start.clone() }
+                let fresh: pf.core.Setting = match k.kind {
+                    .Switch => .Bool { v: !(current is .Some(.Bool { v }) && v) }
+                    .Choice { names, values } => { let c = pick([.Item { title: names[n].clone(), tag: n.to_i64(), on: current is .Some(x) && x == values[n] } for n in 0..names.len()]) ?? { return }; values[c.to_u64()].clone() }
+                    .Text => { let t = ask_text(k.label, "", if current is .Some(.String { v }) { v.clone() } else { "" }, "Set") ?? { return }; .String { v: t } }
+                    .Color => {
+                        // shortcut: colours are typed; use the system's colour panel once somebody misses it.
+                        let t = ask_text(k.label, "A colour as RRGGBB.", if current is .Some(c) { hex_of(c) } else { "FFFFFF" }, "Set") ?? { return }
+                        let .Some(c) = color_of(t) else { return }
+                        c
+                    }
+                    _ => return
+                }
+                a.change_options(now()) { mut o => { let _ = o.properties.insert(key.clone(), fresh.clone()) } }
+                return
+            }
+        }
+        .Type { text } => a.typed = text
+        .Find => {
+            if item_id(a.typed) is .Some(id) { a.loading = true; a.errands.push(.Look { id }); return }
+            a.query.text = a.typed.trim().clone()
+            a.detail = .None
+            a.search_now(false)
+        }
+        .Kind { only } => { a.query.filters.kind = only; a.search_now(true) }
+        .Open { find } => a.open(find)
+        .Tag { name } => { if a.query.filters.apply(name) { a.detail = .None; a.search_now(false) } }
+        .Download { find } => {
+            if !a.can_download() { a.room = .Steam; return }
+            a.loads = [Load1 { find: l.find.clone(), state: l.state.clone() } for l in a.loads if l.find.id != find.id]
+            a.loads.push(Load1 { find: find.clone(), state: .Waiting })
+            a.chore(.Download { path: a.tool_path(), user: a.user.clone(), find })
+        }
+        .Cancel { id } => {
+            let runs = false
+            for l in a.loads { if l.find.id == id && !(l.state is .Waiting || l.state is .Done || l.state is .Failed { .. }) { runs = true } }
+            if runs { a.stop_chore = true; return }
+            a.loads = [Load1 { find: l.find.clone(), state: l.state.clone() } for l in a.loads if l.find.id != id]
+            a.chores = [c.clone() for c in a.chores if !(c is .Download { find, .. } && find.id == id)]
+        }
+        .ShowItem { workshop } => { for i in a.state.items { if i.workshop is .Some(w) && w == workshop { a.focus = i.id.clone() } }; a.room = .All; a.search = ""; a.focused() }
+    }
+}
+
+priv fn flip_tick(mut list: Vec<str>, id: str) { if (list.any { x => x == id }) { list = [x.clone() for x in list if x != id] } else { list.push(id.clone()) } }
+
+fn hex_of(c: pf.core.Setting) -> str {
+    let .Color { red, green, blue } = c else { return "FFFFFF" }
+    let digits = "0123456789ABCDEF"
+    let s = ""
+    for x in [red, green, blue] { let n = std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 255.0).to_u64(); s = "$s${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}" }
+    s
+}
+fn color_of(t: str) -> Option<pf.core.Setting> {
+    let s = t.trim().replace("#", "").lower()
+    if s.len() != 6 { return .None }
+    let v: Vec<f64> = []
+    for i in 0..3 {
+        let n: u64 = 0
+        for k in 0..2 { let c = s.byte(i * 2 + k).to_u64(); n = n * 16 + (if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return .None }) }
+        v.push(n.to_f64() / 255.0)
+    }
+    .Some(.Color { red: v[0], green: v[1], blue: v[2] })
+}
+
+test "colours" {
+    assert color_of("#ff8000") is .Some(c) && hex_of(c) == "FF8000"
+    assert color_of("red") is .None && color_of("12345g") is .None
+}

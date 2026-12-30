@@ -32,6 +32,12 @@ pub shareable extern service Av {
     @objc("cancelReading") fn cancel(reader: Id);
     @objc("copyNextSampleBuffer") fn next(output: Id) -> Option<Id>;
 
+    // Stills.
+    @objc("initWithAsset:") fn stills(o: Id, asset: Id) -> Id;
+    @objc("setAppliesPreferredTrackTransform:") fn set_upright(maker: Id, on: bool);
+    @objc("setMaximumSize:") fn set_most(maker: Id, move s: Size);
+    @objc("copyCGImageAtTime:actualTime:error:") fn still(maker: Id, move at: Time, actual: u64, error: u64) -> Option<Id>;
+
     // Sounds.
     @objc("initWithData:error:") fn sound(o: Id, data: Id, error: Option<Id>) -> Option<Id>;
     @objc("setNumberOfLoops:") fn set_loops(p: Id, n: i64);

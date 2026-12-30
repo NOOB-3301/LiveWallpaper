@@ -8,11 +8,14 @@ pub shareable extern service Cg {
     fn draw_image(ctx: Id, move r: Rect, image: Id) = "CGContextDrawImage"
     fn scale(ctx: Id, x: f64, y: f64) = "CGContextScaleCTM"
     fn fill(ctx: Id, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn fill_rect(ctx: Id, move r: Rect) = "CGContextFillRect"
     fn text_at(ctx: Id, x: f64, y: f64) = "CGContextSetTextPosition"
     fn width(image: Id) -> u64 = "CGImageGetWidth"
     fn height(image: Id) -> u64 = "CGImageGetHeight"
     fn source(data: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateWithData"
     fn image(source: Id, i: u64, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateImageAtIndex"
+    fn source_at(url: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateWithURL"
+    fn small(source: Id, i: u64, options: Id) -> Option<Id> = "CGImageSourceCreateThumbnailAtIndex"
     fn provider(data: Id) -> Option<Id> = "CGDataProviderCreateWithCFData"
     fn font(provider: Id) -> Option<Id> = "CGFontCreateWithDataProvider"
     fn sized(font: Id, size: f64, matrix: u64, attributes: Option<Id>) -> Id = "CTFontCreateWithGraphicsFont"
@@ -58,4 +61,39 @@ pub fn picture(file: [u8]) -> Option<Bitmap> needs { Objc, Cg } {
     let (w, h) = (Cg.width(image), Cg.height(image))
     if w == 0 || h == 0 || w > 16_384 || h > 16_384 { return .None }
     paint(w, h) { ctx => Cg.draw_image(ctx, Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }, image) }
+}
+
+/// The still of a picture or movie file, cut to fill `w` by `h`. Only as much as needed is decoded.
+pub fn still(path: str, movie: bool, w: u64, h: u64) -> Option<Bitmap> needs { Objc, Cg, Av } {
+    let p = Objc.pool_push()
+    defer Objc.pool_pop(p)
+    let url = Objc.file_url(class(c"NSURL"), word(path))
+    let image: Option<Id> = .None
+    if movie {
+        let asset = Av.asset(class(c"AVURLAsset"), url, .None)?
+        let maker = Objc.later(Av.stills(Objc.alloc(class(c"AVAssetImageGenerator")), asset))
+        Av.set_upright(maker, true)
+        Av.set_most(maker, Size { w: w.to_f64() * 2.0, h: h.to_f64() * 2.0 })
+        // Many movies fade in from black.
+        image = Av.still(maker, Av.time(std.f64.min(1.0, Av.seconds(Av.duration(asset)) / 2.0), 600), 0, 0)
+    } else {
+        let source = Cg.source_at(url, .None)?
+        defer Cg.release(source)
+        let options = Objc.later(Objc.make(class(c"NSMutableDictionary")))
+        let yes = Objc.boolean(class(c"NSNumber"), true)
+        Objc.put(options, yes, word("kCGImageSourceCreateThumbnailFromImageAlways"))
+        Objc.put(options, yes, word("kCGImageSourceCreateThumbnailWithTransform"))
+        Objc.put(options, Objc.integer(class(c"NSNumber"), (std.num.max(w, h) * 3 / 2).to_i64()), word("kCGImageSourceThumbnailMaxPixelSize"))
+        image = Cg.small(source, 0, options)
+    }
+    let got = image?
+    defer Cg.release(got)
+    let (iw, ih) = (Cg.width(got).to_f64(), Cg.height(got).to_f64())
+    if iw < 1.0 || ih < 1.0 { return .None }
+    let k = std.f64.max(w.to_f64() / iw, h.to_f64() / ih)
+    paint(w, h) { ctx =>
+        Cg.fill(ctx, 0.1, 0.1, 0.12, 1.0)
+        Cg.fill_rect(ctx, Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() })
+        Cg.draw_image(ctx, Rect { x: (w.to_f64() - iw * k) / 2.0, y: (h.to_f64() - ih * k) / 2.0, w: iw * k, h: ih * k }, got)
+    }
 }
