@@ -229,9 +229,10 @@ pub struct Engine {
     priv shake: [f32; 2] = [0.0, 0.0]
     priv text_scale: f32 = 0.0
     priv sprites: Vec<f32> = []
+    priv host: Option<script.Host> = .None
 }
 
-pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } fails { Error } {
     let warnings: Vec<str> = []
     let scene = Scene.load(vfs, mut warnings)?
     let e = Engine { gpu: pf.gpu.Gpu.open()?, vfs, scene, props, warnings, by_name: Map.new(), sources: Map.new(), names: Map.new(), pool: pf.gpu.Pool.new() }
@@ -239,10 +240,12 @@ pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.F
     let _ = e.target_name("previous")
     let _ = e.target_name(FRAME_NAME)
     e.rebuild()
+    if try { e.start_scripts()? } is .Err(x) { e.warnings.push("${x.msg}; scripts are off") }
     e
 }
 
 pub fn Engine.close(move e: Engine) needs { pf.mac.Objc } {
+    e.stop_scripts()
     e.trim()
     for i in 0..e.drawn.len() { drop_layer(mut e.drawn[i]) }
     for i in e.images { for p in i.pictures { pf.mac.Objc.release(p) } }
@@ -275,7 +278,7 @@ priv fn Engine.target_name(mut e: Engine, name: str) -> u64 {
     i
 }
 
-priv fn Engine.layer(e: Engine, id: i64) -> u64 { e.scene.layers.find_index({ l => l.id == id }) ?? NONE }
+fn Engine.layer(e: Engine, id: i64) -> u64 { e.scene.layers.find_index({ l => l.id == id }) ?? NONE }
 priv fn Engine.parent(e: Engine, i: u64) -> u64 { match e.scene.layers[i].parent { .Some(p) => e.layer(p), .None => NONE } }
 
 priv fn Engine.visible(e: Engine, index: u64) -> bool {
@@ -366,7 +369,7 @@ priv fn Engine.rig(mut e: Engine, i: u64, p: PuppetLayer) -> Rig needs { std.sys
 }
 
 /// Reads the settings and placements that a user property or a script may have changed.
-priv fn Engine.settle(mut e: Engine) {
+fn Engine.settle(mut e: Engine) {
     let g = e.scene.general
     let look = Look { clear: g.clear.vec3(e.props, [0.0, 0.0, 0.0]), shift: g.shift(e.props) }
     if g.shake.truthy(e.props) { look.shake = .Some([g.shake_amplitude.num(e.props, 0.5), g.shake_roughness.num(e.props, 1.0), g.shake_speed.num(e.props, 3.0)]) }
@@ -492,7 +495,7 @@ priv fn Engine.chain(mut e: Engine, x: Effect) -> Chain needs { std.sys.Fs, pf.g
     c
 }
 
-priv fn Engine.place(e: Engine, i: u64, image: u64) -> Option<Spot> {
+fn Engine.place(e: Engine, i: u64, image: u64) -> Option<Spot> {
     let l = e.scene.layers[i]
     let size = if l.size[0] > 0.0 && l.size[1] > 0.0 { l.size } else if image != NONE { [e.images[image].res[2], e.images[image].res[3]] } else { return .None }
     let c = l.color.vec3(e.props, [1.0, 1.0, 1.0])
@@ -529,7 +532,7 @@ priv fn Engine.write(mut e: Engine, i: u64) -> Option<[f32; 4]> needs { std.sys.
 }
 
 /// Draws the texts again after a script changed one or the screen scale moved.
-priv fn Engine.rewrite(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+fn Engine.rewrite(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
     for i in 0..e.drawn.len() {
         if !(e.scene.layers[i].content is .Text(_)) { continue }
         if e.drawn[i].base == NONE && e.drawn[i].shown { e.rebuild(); return }
@@ -691,8 +694,8 @@ priv fn Engine.constants(e: Engine, m: Material, s: shader.StageInfo, vertex: bo
 }
 
 /// Whether anything can change from one frame to the next.
-pub fn Engine.is_animated(e: Engine) -> bool {
-    if e.look.shift is .Some(_) || e.look.shake is .Some(_) { return true }
+pub fn Engine.is_animated(e: Engine) -> bool needs { pf.mac.Objc, script.Js } {
+    if (e.host is .Some(h) && h.animated()) || e.look.shift is .Some(_) || e.look.shake is .Some(_) { return true }
     if (e.items.any { t => t.moves }) { return true }
     e.drawn.any { d => !d.flock.is_empty() || (d.rig.any { r => !r.playing.is_empty() }) || (d.image != NONE && e.images[d.image].frames.len() > 1) }
 }
@@ -738,7 +741,7 @@ priv fn blit(cb: pf.mac.Id, from_: pf.mac.Id, to: pf.mac.Id) needs { pf.gpu.Meta
 pub fn Engine.reads_frame(e: Engine) -> bool { (e.items.any { t => t.reads_frame }) || (e.drawn.any { d => d.flock.any { f => f.normal != NONE } }) }
 
 /// The visible part of the design: left, right, top, bottom.
-priv fn Engine.view(e: Engine, tw: f32, th: f32) -> [f32; 4] {
+fn Engine.view(e: Engine, tw: f32, th: f32) -> [f32; 4] {
     let (w, h) = (e.scene.width, e.scene.height)
     let (x, y) = (tw / w, th / h)
     let (vw, vh) = match e.fit {
@@ -762,8 +765,10 @@ priv fn Engine.content(e: Engine, tw: f32, th: f32) -> [f32; 4] {
     [tw / 2.0 + e.pan[0] * tw - w / 2.0, th / 2.0 + e.pan[1] * th - h / 2.0, w, h]
 }
 
-/// Moves what follows the pointer, the camera shake or a skeleton.
-priv fn Engine.follow(mut e: Engine, now: Input) {
+/// Moves the scene on to `now`: scripts, then what follows the pointer, the camera shake or a
+/// skeleton. Once per frame, however many screens show it; `size` is the first one's.
+pub fn Engine.step(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+    e.run_scripts(now, size)
     e.drift = match e.look.shift {
         // shortcut: direction and scale follow the formula the format's authors use, not measured
         // against Wallpaper Engine; compare side by side and adjust if they differ.
@@ -791,10 +796,9 @@ priv fn sway(s: [f32; 3], time: f32, phase: f32, extent: f32) -> f32 {
     (smooth + std.f32.clamp(s[1], 0.0, 4.0) * 0.25 * std.f32.sin(t * 4.1 + phase * 3.1)) / 1.6 * s[0] * 0.01 * extent
 }
 
-/// Draws a frame into `target`, a texture of that size.
+/// Draws the frame that `step` prepared into `target`, a texture of that size.
 pub fn Engine.encode(mut e: Engine, cb: pf.mac.Id, target: pf.gpu.Target, now: Input) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
     let (tw, th) = (target.w.to_f32(), target.h.to_f32())
-    e.follow(now)
     if e.samples > 1 {
         if e.msaa is .Some(m) && (m.w != target.w || m.h != target.h) { pf.mac.Objc.release(m.t); e.msaa = .None }
         if e.msaa is .None { e.msaa = .Some(pf.gpu.Target { t: e.gpu.target(target.w, target.h, e.samples)?, w: target.w, h: target.h }) }

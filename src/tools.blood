@@ -3,7 +3,7 @@
 namespace pf.tools
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal } {
+    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal, pf.scene.script.Js } {
         let args = std.os.args()
         match args.get(0) ?? "" {
             "shaders" => shaders(args.view_of()[1..])
@@ -18,7 +18,7 @@ pub fn main() -> u8 {
 
 priv fn bad(msg: str) -> pf.scene.Error { pf.scene.Error { msg: msg.clone() } }
 
-priv fn frames(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal } fails { pf.scene.Error } {
+priv fn frames(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal, pf.scene.script.Js } fails { pf.scene.Error } {
     let bench = args[0] == "bench"
     let n = args.len()
     let (w, h) = (std.num.parse_u64(args[n - 2]) ?? 1920, std.num.parse_u64(args[n - 1]) ?? 1080)
@@ -46,9 +46,11 @@ priv fn frames(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.
 }
 
 /// Draws one frame and gives the seconds the GPU took.
-priv fn frame(mut e: pf.scene.Engine, out: pf.gpu.Target, time: f32) -> f64 needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal } fails { pf.scene.Error } {
+priv fn frame(mut e: pf.scene.Engine, out: pf.gpu.Target, time: f32) -> f64 needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal, pf.scene.script.Js } fails { pf.scene.Error } {
     let .Some(cb) = pf.gpu.Metal.command_buffer(e.gpu.queue) else { fail bad("no command buffer") }
-    e.encode(cb, out, pf.scene.Input { time, dt: 1.0 / 60.0 })?
+    let now = pf.scene.Input { time, dt: 1.0 / 60.0 }
+    e.step(now, [out.w.to_f32(), out.h.to_f32()])
+    e.encode(cb, out, now)?
     pf.gpu.Metal.commit(cb)
     pf.gpu.Metal.wait(cb)
     pf.gpu.Metal.gpu_end(cb) - pf.gpu.Metal.gpu_start(cb)

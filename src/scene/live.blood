@@ -1,0 +1,263 @@
+/// What scripts see of a running scene, and how their changes land in it.
+namespace pf.scene
+
+/// What a change needs before the next draw.
+priv struct Changes { place: bool = false, text: bool = false, rebuild: bool = false }
+
+priv fn fixed(v: std.json.Value) -> Bound { Bound { value: v.clone() } }
+
+/// `effects[1].visible` is effect 1, `effects[1].passes[0].constantshadervalues.alpha` a constant of it.
+priv struct EffectField { effect: u64, pass: u64 = 0, key: str = "" }
+
+priv fn effect_field(field: str) -> Option<EffectField> {
+    if !field.starts_with("effects[") { return .None }
+    let end = field.find("]") ?? { return .None }
+    let f = EffectField { effect: std.num.parse_u64(field[8..end]) ?? { return .None } }
+    let rest = field[end + 1..].clone()
+    if rest == ".visible" { return .Some(f) }
+    if !rest.starts_with(".passes[") { return .None }
+    let close = rest.find("]") ?? { return .None }
+    f.pass = std.num.parse_u64(rest[8..close]) ?? { return .None }
+    let tail = rest[close + 1..].clone()
+    if !tail.starts_with(".constantshadervalues.") { return .None }
+    f.key = tail[22..].clone()
+    .Some(f)
+}
+
+/// A vector as the "x y z" that scripts parse.
+priv fn triple(v: std.json.Value) -> str {
+    let f = json.floats(v)
+    match f.len() { 0 => "0 0 0", 1 => "${f[0]} ${f[0]} ${f[0]}", 2 => "${f[0]} ${f[1]} 0", _ => "${f[0]} ${f[1]} ${f[2]}" }
+}
+
+/// Starts the scene's scripts. One that fails becomes a warning; the scene keeps the stored value.
+fn Engine.start_scripts(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } fails { Error } {
+    if e.scene.scripts.is_empty() { return }
+    let host = script.Host.new()?
+    host.set_layers(e.script_layers())?
+    let all = script.Events {}
+    for id in 0..e.scene.scripts.len() {
+        let s = e.scene.scripts[id].clone()
+        let i = e.layer(s.layer)
+        if i == NONE { continue }
+        let name = e.scene.layers[i].name.clone()
+        match e.field(i, s.field) {
+            .Some(v) => if try { host.start(id, s, resolve(s.props, e.props), v, mut all)? } is .Err(x) { e.warnings.push("layer $name: ${s.field} ${x.msg}") }
+            .None => e.warnings.push("layer $name: script on ${s.field} not supported")
+        }
+    }
+    e.warnings.append_move(host.log())
+    e.host = .Some(host)
+    e.obey(all)
+}
+
+/// Runs every script once and applies what changed. `size` is the first screen's, in pixels.
+fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+    let .Some(host) = e.host else { return }
+    let v = e.view(size[0], size[1])
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f32("time", now.time)
+    w.field_f32("dt", now.dt)
+    w.field_f32("tod", seconds_today() / 86400.0)
+    w.field("screen", [size[0], size[1]].to_vec())
+    w.field("canvas", [size[0], size[1]].to_vec())
+    w.field("cursor", [now.pointer[0] * size[0], now.pointer[1] * size[1]].to_vec())
+    // In scene units, y up, through the view the frame is drawn with.
+    w.field("cursorWorld", [v[0] + now.pointer[0] * (v[1] - v[0]), e.scene.height - (v[2] + now.pointer[1] * (v[3] - v[2]))].to_vec())
+    w.field_bool("down", now.down)
+    w.field("left", e.audio[0])
+    w.field("right", e.audio[1])
+    w.end_object()
+    match try { host.frame(w.finish())? } {
+        .Ok(events) => { for l in host.log() { if e.warnings.len() < 256 { e.warnings.push(l.clone()) } }; e.obey(events) }
+        .Err(x) => { e.warnings.push("${x.msg}; scripts stopped"); e.stop_scripts() }
+    }
+}
+
+fn Engine.stop_scripts(mut e: Engine) needs { pf.mac.Objc } { if std.mem.replace(mut e.host, .None) is .Some(h) { h.close() } }
+
+/// Sets a user property and prepares the scene again.
+pub fn Engine.set_property(mut e: Engine, name: str, value: std.json.Value) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+    e.props.map.insert(name.clone(), value.clone())
+    e.rebuild()
+    e.sync_scripts()
+}
+
+priv fn Engine.sync_scripts(e: Engine) needs { pf.mac.Objc, script.Js } {
+    if e.host is .Some(h) { let _ = try { h.set_layers(e.script_layers())? } }
+}
+
+/// Every layer in draw order, as the scripts see them.
+priv fn Engine.script_layers(e: Engine) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for l in e.scene.layers {
+        w.begin_object()
+        w.field_i64("id", l.id)
+        w.field_str("name", l.name)
+        w.field_opt("parent", l.parent)
+        w.field_str("origin", triple(l.origin.get(e.props)))
+        w.field_str("scale", triple(l.scale.get(e.props)))
+        w.field_str("angles", triple(l.angles.get(e.props)))
+        w.field_str("color", triple(l.color.get(e.props)))
+        w.field_f32("alpha", l.alpha.num(e.props, 1.0))
+        w.field_bool("visible", l.visible.truthy(e.props))
+        w.field_str("text", match l.content { .Text(t) => t.value.clone(), _ => "" })
+        w.field_str("size", "${l.size[0]} ${l.size[1]}")
+        w.field_str("parallaxDepth", triple(l.parallax.get(e.props)))
+        w.key("effects")
+        w.begin_array()
+        for x in l.effects { w.begin_object(); w.field_str("name", x.name); w.field_bool("visible", x.visible.truthy(e.props)); w.end_object() }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// The value a script on `field` starts from.
+priv fn Engine.field(e: Engine, i: u64, field: str) -> Option<std.json.Value> {
+    let l = e.scene.layers[i]
+    match field {
+        "origin" => .Some(l.origin.get(e.props))
+        "scale" => .Some(l.scale.get(e.props))
+        "angles" => .Some(l.angles.get(e.props))
+        "color" => .Some(l.color.get(e.props))
+        "alpha" => .Some(l.alpha.get(e.props))
+        "visible" => .Some(.Bool(l.visible.truthy(e.props)))
+        "text" | "text.value" => match l.content { .Text(t) => .Some(.Str(t.value.clone())), _ => .None }
+        _ => {
+            if effect_field(field) is .Some(f) {
+                if f.effect >= l.effects.len() { return .None }
+                if f.key.is_empty() { return .Some(.Bool(l.effects[f.effect].visible.truthy(e.props))) }
+                if f.pass >= l.effects[f.effect].passes.len() { return .None }
+                return match l.effects[f.effect].passes[f.pass].material.constants.get_view(f.key) { .Some(b) => .Some(b.get(e.props)), .None => .None }
+            }
+            if !field.starts_with("instanceoverride.") { return .None }
+            let .Particles(p) = l.content else { return .None }
+            let v = json.at(p.instance, field[17..])
+            if v.is_null() { .None } else if json.has(v, "value") { .Some(json.at(v, "value")) } else { .Some(v) }
+        }
+    }
+}
+
+priv fn Engine.obey(mut e: Engine, events: script.Events) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+    let c = Changes {}
+    for v in events.values { if v.0 < e.scene.scripts.len() { let (layer, field) = (e.scene.scripts[v.0].layer, e.scene.scripts[v.0].field.clone()); e.set(layer, field, v.1, mut c) } }
+    for v in events.scene {
+        match v.0 {
+            "bloom" => e.scene.general.bloom = fixed(v.1)
+            "bloomstrength" => e.scene.general.bloom_strength = fixed(v.1)
+            "bloomthreshold" => e.scene.general.bloom_threshold = fixed(v.1)
+            "clearcolor" => if json.floats(v.1).len() == 3 { e.scene.general.clear = fixed(v.1) }
+            _ => { continue }
+        }
+        c.place = true
+    }
+    // Layers come before fields: a script usually places the ones it just made.
+    if !events.created.is_empty() || !events.moves.is_empty() { e.restructure(events); c.rebuild = true }
+    for f in events.fields { e.set(f.0, f.1, f.2, mut c) }
+    if c.rebuild { e.rebuild(); return }
+    if c.place { e.settle(); for i in 0..e.drawn.len() { if e.drawn[i].spot is .Some(_) { e.drawn[i].spot = e.place(i, e.drawn[i].image) } } }
+    if c.text { e.rewrite() }
+}
+
+/// Puts `v` in `slot` if it is news.
+priv fn change(mut slot: Bound, v: std.json.Value, props: Props) -> bool {
+    if slot.get(props) == v { return false }
+    slot = fixed(v)
+    true
+}
+
+priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut c: Changes) {
+    let i = e.layer(layer)
+    if i == NONE { return }
+    if effect_field(field) is .Some(f) {
+        if f.effect >= e.scene.layers[i].effects.len() { return }
+        if f.key.is_empty() { e.show_effect(i, f.effect, v, mut c); return }
+        if f.pass >= e.scene.layers[i].effects[f.effect].passes.len() { return }
+        let .Some(old) = (match e.scene.layers[i].effects[f.effect].passes[f.pass].material.constants.get_view(f.key) { .Some(b) => .Some(json.floats(b.get(e.props))), .None => .None }) else { return }
+        // Constants are part of the prepared draws. Fades creep to their end by ever smaller steps,
+        // which are not worth preparing for.
+        let new = json.floats(v)
+        let moved = old.len() != new.len()
+        for k in 0..std.num.min(old.len(), new.len()) { if std.f32.abs(old[k] - new[k]) > 0.001 { moved = true } }
+        if moved { e.scene.layers[i].effects[f.effect].passes[f.pass].material.constants.insert(f.key.clone(), fixed(v)); c.rebuild = true }
+        return
+    }
+    if field.starts_with("effect:") && field.ends_with(":visible") { e.show_effect(i, std.num.parse_u64(field[7..field.len() - 8]) ?? NONE, v, mut c); return }
+    match field {
+        "origin" => if change(mut e.scene.layers[i].origin, v, e.props) { c.place = true }
+        "scale" => if change(mut e.scene.layers[i].scale, v, e.props) { c.place = true }
+        "angles" => if change(mut e.scene.layers[i].angles, v, e.props) { c.place = true }
+        "color" => if change(mut e.scene.layers[i].color, v, e.props) { c.place = true }
+        "alpha" => if change(mut e.scene.layers[i].alpha, v, e.props) { c.place = true }
+        "parallaxDepth" => if change(mut e.scene.layers[i].parallax, v, e.props) { c.place = true }
+        "alignment" => {
+            let a = alignment(v.as_str() ?? "")
+            if !(e.scene.layers[i].content is .Text(_)) && e.scene.layers[i].alignment != a { e.scene.layers[i].alignment = a; c.place = true }
+        }
+        "visible" => {
+            let on = json.truthy(v)
+            if e.scene.layers[i].visible.truthy(e.props) != on { e.scene.layers[i].visible = fixed(.Bool(on)); c.rebuild = true }
+        }
+        "text" | "text.value" => {
+            let s = plain(v)
+            let .Text(t) = e.scene.layers[i].content else { return }
+            if t.value != s { e.scene.layers[i].content = .Text(TextLayer { value: s, ..t.clone() }); c.text = true }
+        }
+        _ => {
+            if !field.starts_with("instanceoverride.") { return }
+            let .Particles(p) = e.scene.layers[i].content else { return }
+            let o = std.json.object()
+            each_field(p.instance) { k, x => if k != field[17..] { o.push(k, x) } }
+            let key = field[17..].clone()
+            o.push(key, v)
+            let instance = o.finish()
+            let system = p.system.clone()
+            if i < e.drawn.len() { for k in mut e.drawn[i].flock { k.sim.apply(resolve(instance, e.props)) } }
+            e.scene.layers[i].content = .Particles(ParticleLayer { system, instance })
+        }
+    }
+}
+
+priv fn Engine.show_effect(mut e: Engine, i: u64, n: u64, v: std.json.Value, mut c: Changes) {
+    if n >= e.scene.layers[i].effects.len() || e.scene.layers[i].effects[n].visible.truthy(e.props) == json.truthy(v) { return }
+    e.scene.layers[i].effects[n].visible = fixed(.Bool(json.truthy(v)))
+    c.rebuild = true
+}
+
+/// Adds the layers scripts made and moves layers in the draw order; the rebuild that follows finds
+/// what each one had by its id.
+priv fn Engine.restructure(mut e: Engine, events: script.Events) needs { std.sys.Fs } {
+    for c in events.created {
+        let o = std.json.object()
+        o.push("id", std.json.Value.parse("${c.id}") ?? .Null)
+        o.push("name", .Str(c.path.clone()))
+        o.push("image", .Str(e.asset(c.path, c.workshop)))
+        match try { Layer.read(e.vfs, o.finish(), mut e.warnings)? } { .Ok(l) => e.scene.layers.push(l), .Err(x) => e.warnings.push("script layer ${c.path}: ${x.msg}") }
+    }
+    for m in events.moves {
+        let from = e.layer(m.0)
+        if from == NONE { continue }
+        let l = e.scene.layers.remove(from) ?? { continue }
+        // Never past the end, so it cannot fail.
+        let _ = try { e.scene.layers.insert(std.num.min(m.1, e.scene.layers.len()), l)? }
+    }
+}
+
+/// Scripts name files as their author saw them; publishing moved a workshop script's own under
+/// `<folder>/workshop/<id>/`.
+priv fn Engine.asset(e: Engine, path: str, workshop: str) -> str needs { std.sys.Fs } {
+    if workshop.is_empty() || (e.vfs.with(path) { _d => true }) is .Some(_) { return path.clone() }
+    let cut = path.find("/") ?? NONE
+    let there = if cut == NONE { "workshop/$workshop/$path" } else { "${path[0..cut]}/workshop/$workshop/${path[cut + 1..]}" }
+    if (e.vfs.with(there) { _d => true }) is .Some(_) { there } else { path.clone() }
+}
+
+test "script paths into effects" {
+    assert effect_field("effects[0].visible") is .Some(a) && a.effect == 0 && a.key.is_empty()
+    assert effect_field("effects[1].passes[2].constantshadervalues.alpha") is .Some(b) && b.effect == 1 && b.pass == 2 && b.key == "alpha"
+    assert effect_field("effects[1].passes[0].combos.X") is .None && effect_field("origin") is .None
+}
