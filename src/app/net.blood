@@ -1,0 +1,46 @@
+/// Requests, made by the system's own `curl`: it brings the TLS that Apple keeps up to date.
+/// The address goes in through its standard input, because a Steam key can be part of it and anybody on
+/// the Mac can read the arguments of a program.
+namespace pf.app
+
+pub struct Answer { code: u64, text: str }
+
+priv fn quoted_word(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "").replace("\r", "")}\"" }
+
+/// What `curl` reads: one option a line.
+priv fn order(url: str, body: Option<str>, file: Option<str>) -> str {
+    let s = "url = ${quoted_word(url)}\n"
+    if body is .Some(b) { s = "${s}data = ${quoted_word(b)}\n" }
+    if file is .Some(f) { s = "${s}output = ${quoted_word(f)}\n" }
+    s
+}
+
+/// Fetches `url`, posting `body` when there is one, into `file` or into the answer. Only over https.
+pub fn fetch(url: str, body: Option<str>, file: Option<str>, most: u64, seconds: u64) -> Result<Answer, Oops> needs { std.sys.Process } {
+    if !url.starts_with("https://") { return .Err(.Network { why: "not a secure address" }) }
+    let c = std.sys.command("/usr/bin/curl")
+    for a in ["-q", "--config", "-", "--silent", "--show-error", "--location", "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https"] { std.sys.arg(mut c, a) }
+    for a in ["--connect-timeout", "20", "--max-time", "$seconds", "--max-filesize", "$most", "--write-out", "\n%{http_code}"] { std.sys.arg(mut c, a) }
+    c.stdout = .Capture
+    c.stderr = .Capture
+    let done = try {
+        let p = std.sys.spawn_stdin(c)?
+        // Cut short, it fails by itself.
+        let _ = try { p.write_all(std.bytes.of_str(order(url, body, file)))? }
+        p.close_stdin()
+        p.close()?
+    }
+    let .Ok(o) = done else { return .Err(.Network { why: "curl could not run" }) }
+    let at = o.stdout.rfind("\n") ?? 0
+    let code = std.num.parse_u64(o.stdout[at..o.stdout.len()].trim()) ?? 0
+    if o.status is .Code { code: 0 } && code != 0 { return .Ok(Answer { code, text: o.stdout[0..at].clone() }) }
+    // curl: (6) Could not resolve host: api.steampowered.com
+    let why = o.stderr.trim()
+    let from = match try { why.find(") ")? } { .Ok(i) => i + 2, .Err(_) => 0 }
+    .Err(.Network { why: why[from..why.len()].clone() })
+}
+
+test "curl reads an address as it is" {
+    assert order("https://a/?k=\"x\\y\"\nurl = b", .None, .None) == "url = \"https://a/?k=\\\"x\\\\y\\\"url = b\"\n"
+    provide { std.sys.SystemProcess } { assert fetch("http://example.com", .None, .None, 10, 1) is .Err(_) }
+}

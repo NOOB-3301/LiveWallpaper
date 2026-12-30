@@ -1,0 +1,257 @@
+/// Putting wallpapers into the library: movies stay where they are, scenes and downloads are copied into
+/// a folder of the app.
+namespace pf.app
+
+/// 3 GB.
+priv const LARGEST: u64 = 3000000000
+/// Goes up when `judge` learns something, so that older verdicts are renewed.
+pub const VERDICT: i64 = 2
+
+pub fn new_id() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? [0u8; 16].to_vec()
+    let hex = "0123456789ABCDEF"
+    let s = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { s = "$s-" }
+        let x = (if i == 6 { b[i] & 15 | 64 } else if i == 8 { b[i] & 63 | 128 } else { b[i] }).to_u64()
+        s = "$s${hex[x / 16..x / 16 + 1]}${hex[x % 16..x % 16 + 1]}"
+    }
+    s
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { match try { std.sys.Fs.stat(path)? } { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+fn name_of(path: str) -> str { path[(match try { path.rfind("/")? } { .Ok(i) => i + 1, .Err(_) => 0 })..path.len()].clone() }
+fn ending_of(path: str) -> str { let n = name_of(path); match try { n.rfind(".")? } { .Ok(i) => n[i + 1..n.len()].lower(), .Err(_) => "" } }
+fn is_movie(path: str) -> bool { match ending_of(path) { "mp4" | "m4v" | "mov" => true, _ => false } }
+fn names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(folder) ?? []
+    let out: Vec<str> = [e.name.clone() for e in list]
+    out.sort()
+    out
+}
+
+/// `inner` inside `folder`, unless it leads out of it.
+fn inside_of(folder: str, inner: str) -> Option<str> needs { std.sys.Fs } {
+    if inner.is_empty() || inner.starts_with("/") || inner.contains("\\") || inner.split("/").contains("..") { return .None }
+    let (base, file) = (std.sys.Fs.resolve(folder) ?? "", std.sys.Fs.resolve("$folder/$inner") ?? "")
+    if !base.is_empty() && file.starts_with("$base/") { .Some(file) } else { .None }
+}
+
+pub enum Source { Movie, Package, Folder, Other }
+
+/// What a file that somebody dropped is.
+pub fn source_of(path: str) -> Source needs { std.sys.Fs } {
+    if is_folder(path) {
+        if there("$path/scene.json") { return .Folder }
+        let n = names(path)
+        return if n.contains("project.json") && (n.any { x => x.lower().ends_with(".pkg") }) { .Folder } else { .Other }
+    }
+    if !there(path) { return .Other }
+    if is_movie(path) { .Movie } else if ending_of(path) == "pkg" { .Package } else { .Other }
+}
+
+pub fn movie_item(path: str) -> pf.core.Item needs { std.sys.Random } { pf.core.Item { id: new_id(), path: path.clone() } }
+
+/// The fields of Wallpaper Engine's `project.json` that matter here.
+priv struct Project { title: str = "", kind: str = "", file: str = "", preview: str = "" }
+
+priv fn field_of(v: std.json.Value, key: str) -> str from {} { pf.scene.json.text(v, key, "").trim().clone() }
+
+priv fn project_of(folder: str) -> Project needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("$folder/project.json") ?? { return Project {} }
+    let at: u64 = if raw.len() >= 3 && raw[0] == 0xEF { 3 } else { 0 }
+    let v = std.json.Value.parse_bytes(raw.view_of()[at..raw.len()]) ?? { return Project {} }
+    Project { title: field_of(v, "title"), kind: field_of(v, "type").lower(), file: field_of(v, "file"), preview: field_of(v, "preview") }
+}
+
+/// Copies files and folders; links are left out, so nothing from elsewhere comes along.
+priv fn copy(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.lstat(from)?
+    match s.kind {
+        .Dir => {
+            std.sys.Fs.make_dir_all(to)?
+            for n in names(from) { copy("$from/$n", "$to/$n")? }
+        }
+        .File => { let _ = std.sys.Fs.copy_file(from, to)? }
+        _ => {}
+    }
+}
+
+priv fn weight(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.lstat(path) ?? { return 0 }
+    if !(s.kind is .Dir) { return s.len }
+    let n: u64 = 0
+    for x in names(path) { n += weight("$path/$x") }
+    n
+}
+
+/// The scene file of a downloaded folder.
+priv fn scene_file(folder: str, p: Project) -> Option<str> needs { std.sys.Fs } {
+    if inside_of(folder, p.file) is .Some(f) && there(f) && (ending_of(f) == "pkg" || name_of(f).lower() == "scene.json") { return .Some(p.file.clone()) }
+    if there("$folder/scene.pkg") { return .Some("scene.pkg") }
+    for n in names(folder) { if n.lower().ends_with(".pkg") { return .Some(n.clone()) } }
+    if there("$folder/scene.json") { .Some("scene.json") } else { .None }
+}
+
+/// How much of a scene can be shown, or nothing when it cannot be read.
+pub fn judge(path: str) -> Option<pf.core.SceneInfo> needs { std.sys.Fs, pf.core.Where } {
+    let opened = try { pf.scene.Vfs.open(path, pf.core.assets())? }
+    let .Ok(all) = move opened else { return .None }
+    let own_files = try { pf.scene.Vfs.open(path, "")? }
+    let .Ok(own) = move own_files else { return .None }
+    let read = try { own.json(if path.ends_with(".pkg") { "scene.json" } else { name_of(path) })? }
+    let .Ok(scene) = move read else { return .None }
+    let size = pf.scene.json.at(pf.scene.json.at(scene, "general"), "orthogonalprojection")
+    let info = pf.core.SceneInfo {
+        design_width: pf.scene.json.int(size, "width", 1920), design_height: pf.scene.json.int(size, "height", 1080), analysis_revision: VERDICT
+    }
+    let missing = false
+    for o in pf.scene.list(scene, "objects") {
+        for key in ["image", "particle"] {
+            let name = pf.scene.json.text(o, key, "")
+            if name.is_empty() || has_file(own, name) { continue }
+            info.needs_shared_assets = true
+            if !has_file(all, name) { missing = true }
+        }
+    }
+    if missing { info.support = .Partial; info.notes = ["Some images are missing or unreadable."] }
+    .Some(info)
+}
+
+priv fn has_file(v: pf.scene.Vfs, name: str) -> bool needs { std.sys.Fs } { v.with(name) { _ => true } ?? false }
+
+priv fn unreadable() -> pf.core.SceneInfo { pf.core.SceneInfo { support: .PreviewOnly, notes: ["This scene’s files couldn’t be read, so only its preview is shown."], analysis_revision: VERDICT } }
+
+/// A fresh verdict for a scene that an older version looked at.
+pub fn judge_again(i: pf.core.Item) -> pf.core.Item needs { std.sys.Fs, pf.core.Where } { pf.core.Item { scene: .Some(judge(i.path) ?? unreadable()), ..i.clone() } }
+
+/// What a wallpaper is called and where it comes from.
+pub struct About { title: str, author: Option<str> = .None, workshop: Option<str> = .None, tags: Vec<str> = [], preview: str = "" }
+
+/// Copies the scene in `folder` to `Library/<id>`. Either all of it arrives or nothing.
+priv fn add_scene(id: str, folder: str, p: Project, about: About) -> Result<pf.core.Item, Oops> needs { std.sys.Fs, std.sys.Random, std.sys.Process, pf.core.Where } {
+    let .Some(file) = scene_file(folder, p) else { return .Err(.Import { why: "This wallpaper has no scene file." }) }
+    let packed = ending_of(file) == "pkg"
+    if weight(if packed { "$folder/$file" } else { folder.clone() }) > LARGEST { return .Err(.Import { why: "This wallpaper is larger than 3 GB." }) }
+    let read = judge("$folder/$file")
+    let whole = read is .Some(_)
+    let info = read ?? unreadable()
+    put(id, about) { partial => try {
+        if packed { let _ = std.sys.Fs.copy_file("$folder/$file", "$partial/scene.pkg")? } else { copy(folder, "$partial/scene")? }
+        let preview = picture(folder, p, about.preview, partial)
+        if !whole && preview is .None { fail std.sys.io(.Invalid, "the scene’s files couldn’t be read and it has no preview image") }
+        if there("$folder/project.json") { let _ = std.sys.Fs.copy_file("$folder/project.json", "$partial/project.json")? }
+        Placed { file: if packed { "scene.pkg" } else { "scene/$file" }, preview, scene: .Some(info.clone()) }
+    } }
+}
+
+priv struct Placed { file: str, preview: Option<str>, scene: Option<pf.core.SceneInfo> }
+
+/// Fills a new folder with `f` and swaps it for the old one.
+priv fn put(id: str, about: About, f: str -> Result<Placed, std.sys.IoError>) -> Result<pf.core.Item, Oops> needs { std.sys.Fs, std.sys.Random, pf.core.Where } {
+    let folder = "${pf.core.library()}/$id"
+    let partial = "$folder.partial"
+    let _ = try { std.sys.Fs.remove_tree(partial)? }
+    let done = try {
+        std.sys.Fs.make_dir_all(partial)?
+        let placed = match f(partial) { .Ok(x) => x, .Err(e) => { fail e } }
+        if there(folder) { std.sys.Fs.remove_tree(folder)? }
+        std.sys.Fs.rename(partial, folder)?
+        placed
+    }
+    match move done {
+        .Ok(p) => .Ok(pf.core.Item {
+            id: new_id(), path: "$folder/${p.file}", title: .Some(about.title.clone()), author: about.author.clone(), workshop: about.workshop.clone()
+            preview: match p.preview { .Some(n) => .Some("$folder/$n"), .None => .None }, tags: if about.tags.is_empty() { .None } else { .Some(about.tags.clone()) }, scene: p.scene
+        })
+        .Err(e) => { let _ = try { std.sys.Fs.remove_tree(partial)? }; .Err(.Import { why: "${e.kind}: ${e.path}" }) }
+    }
+}
+
+/// The kind of a picture by its first bytes, whatever its name says.
+priv fn picture_kind(b: [u8]) -> str {
+    if b.len() < 4 { return "" }
+    if b[0] == 0xFF && b[1] == 0xD8 { "jpg" } else if b[0] == 0x89 && b[1] == 0x50 { "png" } else if b[0] == 71 && b[1] == 73 && b[2] == 70 { "gif" } else { "" }
+}
+
+/// Puts the preview picture into `into` and gives its name; one that is not there is fetched.
+priv fn picture(folder: str, p: Project, remote: str, into: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let given = inside_of(folder, p.preview) ?? ""
+    if given.is_empty() || !there(given) { for e in ["jpg", "jpeg", "png", "gif"] { if there("$folder/preview.$e") { given = "$folder/preview.$e"; break } } }
+    let draft = "$into/preview.tmp"
+    if !given.is_empty() { let _ = try { std.sys.Fs.copy_file(given, draft)? } } else if !remote.is_empty() { let _ = fetch(remote, .None, .Some(draft.clone()), 8000000, 20) }
+    let kind = picture_kind(std.sys.Fs.read(draft) ?? [])
+    if kind.is_empty() { let _ = try { std.sys.Fs.remove(draft)? }; return .None }
+    if (try { std.sys.Fs.rename(draft, "$into/preview.$kind")? }) is .Ok(_) { .Some("preview.$kind") } else { .None }
+}
+
+/// A scene from the user's disk; it gets a folder of its own but no Workshop number.
+pub fn add_local(path: str) -> Result<pf.core.Item, Oops> needs { std.sys.Fs, std.sys.Random, std.sys.Process, pf.core.Where } {
+    let id = "local-${new_id()[0..8]}"
+    let about = About { title: if is_folder(path) { name_of(path) } else { pf.core.stem(path) } }
+    if is_folder(path) { return add_scene(id, path, project_of(path), about) }
+    // Only the package itself: its neighbours are not part of the wallpaper.
+    if weight(path) > LARGEST { return .Err(.Import { why: "This wallpaper is larger than 3 GB." }) }
+    let .Some(info) = judge(path) else { return .Err(.Import { why: "The scene’s files couldn’t be read and it has no preview image." }) }
+    put(id, about) { partial => try { let _ = std.sys.Fs.copy_file(path, "$partial/scene.pkg")?; Placed { file: "scene.pkg", preview: .None, scene: .Some(info.clone()) } } }
+}
+
+/// What SteamCMD left in `folder`, as a wallpaper. `plays` asks the system whether it can decode a movie.
+pub fn add_download(f: Find, folder: str, plays: str -> bool) -> Result<pf.core.Item, Oops> needs { std.sys.Fs, std.sys.Random, std.sys.Process, pf.core.Where } {
+    let p = project_of(folder)
+    let about = About { title: if p.title.is_empty() { f.title.clone() } else { p.title.clone() }, workshop: .Some(f.id.clone()), tags: f.tags.clone(), preview: f.preview.clone() }
+    let kind: Kind = match p.kind { "scene" => .Scene, "video" => .Video, "web" => .Web, "application" => .Application, _ => f.kind() }
+    if kind == .Scene { return add_scene(f.id, folder, p, about) }
+    if kind == .Web || kind == .Application { return .Err(.CannotPlay { kind }) }
+    let file = if inside_of(folder, p.file) is .Some(x) && there(x) { p.file.clone() } else { "" }
+    if file.is_empty() { for n in names(folder) { if is_movie(n) { file = n.clone(); break } } }
+    if file.is_empty() { for n in names(folder) { match ending_of(n) { "webm" | "avi" | "wmv" | "mkv" | "flv" | "mpg" | "mpeg" | "ogv" => { file = n.clone(); break }, _ => {} } } }
+    if file.is_empty() { return .Err(.Empty) }
+    let ext = ending_of(file)
+    if !is_movie(file) { return .Err(.Format { ext: if ext.is_empty() { "unknown" } else { ext } }) }
+    if !plays("$folder/$file") { return .Err(.Codec) }
+    put(f.id, about) { partial => try {
+        copy("$folder/$file", "$partial/video.$ext")?
+        if there("$folder/project.json") { let _ = std.sys.Fs.copy_file("$folder/project.json", "$partial/project.json")? }
+        Placed { file: "video.$ext", preview: picture(folder, p, about.preview, partial), scene: .None }
+    } }
+}
+
+/// Deletes the files of a removed wallpaper if they are ours, in the library; others are never touched.
+pub fn erase(i: pf.core.Item) needs { std.sys.Fs, pf.core.Where } {
+    let root = "${pf.core.library()}/"
+    if !i.path.starts_with(root) { return }
+    let rest = i.path[root.len()..i.path.len()].clone()
+    let id = rest.split("/").get(0) ?? ""
+    if id.is_empty() || id == "." || rest.split("/").contains("..") || !rest.contains("/") { return }
+    let _ = try { std.sys.Fs.remove_tree("$root$id")? }
+}
+
+test "files find their way into the library and out again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemProcess, pf.core.Me, pf.core.TestHome } {
+        let dir = std.r#test.TempDir.with_prefix("shelf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = "${dir.path()}"
+        std.sys.Fs.write("$d/project.json", std.bytes.of_str("{\"title\":\" Rain \",\"type\":\"Scene\",\"file\":\"scene.json\",\"preview\":\"../../etc/hosts\"}"))?
+        std.sys.Fs.write("$d/scene.json", std.bytes.of_str("{\"general\":{\"orthogonalprojection\":{\"width\":100,\"height\":50}},\"objects\":[{\"image\":\"gone.json\"}]}"))?
+        std.sys.Fs.symlink("/etc/hosts", "$d/link")?
+        assert source_of(d) is .Folder && inside_of(d, "link") is .None && inside_of(d, "scene.json") is .Some(_)
+        let made = add_local(d)
+        let .Ok(item) = made else { assert false; return }
+        assert item.is_scene() && item.workshop is .None && there(item.path) && !there("${item.folder()}/link")
+        let .Some(info) = item.scene else { assert false; return }
+        assert info.design_width == 100 && info.support is .Partial && info.needs_shared_assets
+        let f = Find { id: "3345509823", title: "Rain" }
+        assert add_download(Find { tags: ["Web"], ..f.clone() }, d, { _ => true }) is .Ok(_)
+        std.sys.Fs.write("$d/project.json", std.bytes.of_str("{\"type\":\"video\",\"file\":\"a.webm\"}"))?
+        std.sys.Fs.write("$d/a.webm", [1])?
+        assert add_download(f, d, { _ => true }) == .Err(.Format { ext: "webm" })
+        erase(pf.core.Item { id: "", path: "$d/scene.json" })
+        assert there("$d/scene.json")
+        erase(item)
+        assert !there(item.path)
+        erase(pf.core.Item { id: "", path: "${pf.core.library()}/3345509823/scene/scene.json" })
+        assert !there("${pf.core.library()}/3345509823") && new_id().len() == 36
+    }
+}
