@@ -1,0 +1,311 @@
+/// `scene.json` and the model, material and effect files it points to, reduced to what is drawn.
+namespace pf.scene
+
+/// What the user set, by property name.
+pub struct Props { map: Map<str, std.json.Value> }
+
+pub fn Props.new() -> Props { Props { map: Map.new() } }
+
+/// A value that a user property may override: `{"user": "name", "value": v}`, or with
+/// `{"user": {"name": .., "condition": "1"}}` a comparison with a combo property.
+pub struct Bound { value: std.json.Value, user: str = "", condition: Option<str> = .None }
+
+pub fn Bound.read(v: Option<view std.json.Value>, fallback: std.json.Value) -> Bound {
+    let .Some(v) = v else { return Bound { value: fallback.clone() } }
+    if !(v is .Object { .. }) || !(json.has(v, "user") || json.has(v, "value") || json.has(v, "script")) { return Bound { value: v.to_owned() } }
+    let b = Bound { value: v.get("value") ?? fallback.clone() }
+    if v.get_view("user") is .Some(u) {
+        match u {
+            .Str(s) => b.user = s.clone()
+            .Object { .. } => {
+                b.user = json.text(u, "name", "")
+                if u.get_view("condition") is .Some(c) { b.condition = .Some(plain(c)) }
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
+priv fn bound(o: std.json.Value, key: str, fallback: std.json.Value) -> Bound { Bound.read(o.get_view(key), fallback) }
+priv fn real(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+
+/// A JSON value as the text a combo compares: strings without quotes.
+pub fn plain(v: std.json.Value) -> str { match v { .Str(s) => s.clone(), _ => v.encode() } }
+
+pub fn Bound.get(b: Bound, props: Props) -> std.json.Value {
+    if b.user.is_empty() { return b.value.clone() }
+    let .Some(p) = props.map.get_view(b.user) else { return b.value.clone() }
+    match b.condition { .Some(c) => .Bool(plain(p) == c), .None => p.to_owned() }
+}
+
+pub fn Bound.truthy(b: Bound, props: Props) -> bool { json.truthy(b.get(props)) }
+pub fn Bound.num(b: Bound, props: Props, fallback: f32) -> f32 { json.first(b.get(props), fallback) }
+pub fn Bound.vec2(b: Bound, props: Props, d: [f32; 2]) -> [f32; 2] { json.vec2(b.get(props), d) }
+pub fn Bound.vec3(b: Bound, props: Props, d: [f32; 3]) -> [f32; 3] { json.vec3(b.get(props), d) }
+
+/// An object whose fields may be bound to properties, with each replaced by what is in effect.
+pub fn resolve(v: std.json.Value, props: Props) -> std.json.Value {
+    if !v.is_object() { return v.clone() }
+    let out = std.json.object()
+    each_field(v) { k, f => out.push(k, if json.has(f, "value") || json.has(f, "user") { Bound.read(.Some(f), .Null).get(props) } else { f.clone() }) }
+    out.finish()
+}
+
+/// An image's `alignment` as the shift from its origin to its centre, in sizes, y down.
+pub fn alignment(name: str) -> [f32; 2] {
+    let n = std.text.ascii_lower_str(name)
+    [
+        if n.contains("left") { 0.5 } else if n.contains("right") { -0.5 } else { 0.0 }
+        if n.contains("top") { 0.5 } else if n.contains("bottom") { -0.5 } else { 0.0 }
+    ]
+}
+
+pub fn blend_named(s: str) -> pf.gpu.Blend { match s { "normal" => .Normal, "additive" => .Additive, "disabled" => .Disabled, _ => .Translucent } }
+
+pub struct Material {
+    shader: str
+    blend: pf.gpu.Blend
+    /// Texture names by slot; "" keeps the shader's default or the bound render target.
+    textures: Vec<str> = []
+    combos: Map<str, i64>
+    /// `constantshadervalues`, by the uniform note's `material` name.
+    constants: Map<str, Bound>
+}
+
+pub fn Material.load(v: Vfs, path: str) -> Material needs { std.sys.Fs } fails { Error } {
+    let file = v.json(path)?
+    let pass = json.at(file, "passes").at(0) ?? .Null
+    let m = Material { shader: json.text(pass, "shader", "genericimage2"), blend: blend_named(json.text(pass, "blending", "translucent")), combos: Map.new(), constants: Map.new() }
+    m.override(pass)
+    m
+}
+
+/// Puts a pass object's `textures`, `combos` and `constantshadervalues` on top.
+priv fn Material.override(mut m: Material, pass: std.json.Value) {
+    if pass.get_view("textures") is .Some(.List(items)) {
+        for i in 0..items.len() {
+            if items[i] is .Str(name) {
+                while m.textures.len() <= i { m.textures.push("") }
+                m.textures[i] = name.clone()
+            }
+        }
+    }
+    each_field(json.at(pass, "combos")) { k, v => m.combos.insert(k.clone(), json.first(v, 0.0).to_i64()) }
+    each_field(json.at(pass, "constantshadervalues")) { k, v => m.constants.insert(k.clone(), Bound.read(.Some(v), .Null)) }
+}
+
+/// Every field of an object, in file order; nothing for any other value.
+pub fn each_field(v: std.json.Value, f: (str, std.json.Value) -> ()) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() { f(keys[i], values[i]) }
+}
+
+pub fn list(v: std.json.Value, key: str) -> Vec<std.json.Value> { match json.at(v, key) { .List(items) => [x.clone() for x in items.view_of()], _ => [] } }
+
+pub struct Bind { name: str, slot: u64 }
+pub struct Pass { material: Material, target: str, binds: Vec<Bind> }
+pub struct Fbo { name: str, scale: f32 }
+pub struct Effect { name: str, visible: Bound, passes: Vec<Pass>, fbos: Vec<Fbo> }
+
+/// A text object's own fields; placement, colour and effects come from the layer.
+pub struct TextLayer { font: str, points: f32, h_align: str, v_align: str, padding: f32, value: str }
+
+pub struct ParticleLayer { system: str, instance: std.json.Value }
+
+pub struct Move { id: i64, rate: Bound, blend: Bound, additive: bool, visible: Bound }
+pub struct PuppetLayer { model: str, moves: Vec<Move> }
+
+/// What a layer shows. A group only positions its children.
+pub enum Content {
+    Group
+    Image(Material)
+    Puppet { material: Material, puppet: PuppetLayer }
+    Text(TextLayer)
+    Particles(ParticleLayer)
+}
+
+pub struct Layer {
+    id: i64
+    name: str
+    parent: Option<i64>
+    /// Attachment point of a puppet parent the layer follows, or "".
+    attachment: str
+    origin: Bound
+    scale: Bound
+    angles: Bound
+    size: [f32; 2]
+    /// Shift of the image centre from `origin`, in sizes (y down).
+    alignment: [f32; 2]
+    parallax: Bound
+    alpha: Bound
+    color: Bound
+    brightness: f32
+    visible: Bound
+    content: Content
+    effects: Vec<Effect>
+}
+
+/// A script on one value of an object, e.g. under `text`.
+pub struct Script { layer: i64, field: str, source: str, props: std.json.Value }
+
+pub struct Sound { name: str, files: Vec<str>, volume: Bound, visible: Bound, random: bool, silent: bool, single: bool }
+
+pub struct Shift { amount: f32, delay: f32, influence: f32 }
+
+/// Scene-wide switches; each may follow a user property.
+pub struct General {
+    clear: Bound
+    parallax: Bound, parallax_amount: Bound, parallax_delay: Bound, parallax_mouse: Bound
+    shake: Bound, shake_amplitude: Bound, shake_roughness: Bound, shake_speed: Bound
+    bloom: Bound, bloom_strength: Bound, bloom_threshold: Bound, bloom_tint: Bound
+}
+
+/// Camera parallax in effect, or `.None` while it is off.
+pub fn General.shift(g: General, p: Props) -> Option<Shift> {
+    if !g.parallax.truthy(p) { return .None }
+    .Some(Shift { amount: g.parallax_amount.num(p, 0.5), delay: g.parallax_delay.num(p, 0.1), influence: g.parallax_mouse.num(p, 1.0) })
+}
+
+pub struct Scene {
+    width: f32
+    height: f32
+    general: General
+    layers: Vec<Layer> = []
+    /// In file order.
+    scripts: Vec<Script> = []
+    sounds: Vec<Sound> = []
+}
+
+pub fn Scene.load(v: Vfs, mut warnings: Vec<str>) -> Scene needs { std.sys.Fs } fails { Error } {
+    let file = v.json("scene.json")?
+    let g = json.at(file, "general")
+    let ortho = json.at(g, "orthogonalprojection")
+    let general = General {
+        clear: bound(g, "clearcolor", .Str("0 0 0"))
+        parallax: bound(g, "cameraparallax", .Bool(false)), parallax_amount: bound(g, "cameraparallaxamount", real(0.5))
+        // Scenes that never touched the influence slider leave it out; full influence is the default.
+        parallax_delay: bound(g, "cameraparallaxdelay", real(0.1)), parallax_mouse: bound(g, "cameraparallaxmouseinfluence", real(1.0))
+        shake: bound(g, "camerashake", .Bool(false)), shake_amplitude: bound(g, "camerashakeamplitude", real(0.5))
+        shake_roughness: bound(g, "camerashakeroughness", real(1.0)), shake_speed: bound(g, "camerashakespeed", real(3.0))
+        bloom: bound(g, "bloom", .Bool(false)), bloom_strength: bound(g, "bloomstrength", real(2.0))
+        bloom_threshold: bound(g, "bloomthreshold", real(0.65)), bloom_tint: bound(g, "bloomtint", .Str("1 1 1"))
+    }
+    let s = Scene { width: json.num(ortho, "width", 1920.0).to_f32(), height: json.num(ortho, "height", 1080.0).to_f32(), general }
+    for o in list(file, "objects") {
+        find_scripts(json.int(o, "id", -1), "", o, mut s.scripts)
+        if json.has(o, "sound") && !json.at(o, "sound").is_null() { s.sounds.push(sound(o)); continue }
+        let odd = false
+        for k in ["light", "model"] { if !json.at(o, k).is_null() { odd = true; warnings.push("${json.text(o, "name", "?")}: $k objects are not drawn") } }
+        if odd { continue }
+        match try { Layer.read(v, o, mut warnings)? } {
+            .Ok(l) => s.layers.push(l)
+            .Err(e) => warnings.push("layer ${json.text(o, "name", "?")}: ${e.msg}")
+        }
+    }
+    // An auto projection is as big as the largest image; 1920x1080 would crop such a scene.
+    if json.flag(ortho, "auto") || s.width <= 0.0 || s.height <= 0.0 {
+        let best: f32 = 0.0
+        for l in s.layers { let a = l.size[0] * l.size[1]; if a > best { best = a; s.width = l.size[0]; s.height = l.size[1] } }
+    }
+    s
+}
+
+/// Every `{"script": ..}` value under an object, with its path.
+priv fn find_scripts(layer: i64, path: str, v: std.json.Value, mut out: Vec<Script>) {
+    match v {
+        .Object { keys, values } => {
+            if v.get_view("script") is .Some(.Str(source)) {
+                out.push(Script { layer, field: path.clone(), source: source.clone(), props: json.at(v, "scriptproperties") })
+                return
+            }
+            for i in 0..keys.len() { find_scripts(layer, if path.is_empty() { keys[i].clone() } else { "$path.${keys[i]}" }, values[i], mut out) }
+        }
+        .List(items) => { for i in 0..items.len() { find_scripts(layer, "$path[$i]", items[i], mut out) } }
+        _ => {}
+    }
+}
+
+priv fn sound(o: std.json.Value) -> Sound {
+    let files: Vec<str> = []
+    match json.at(o, "sound") {
+        .Str(s) => files.push(s.clone())
+        .List(items) => { for x in items.view_of() { if x is .Str(s) { files.push(s.clone()) } } }
+        _ => {}
+    }
+    let mode = json.text(o, "playbackmode", "loop")
+    Sound { name: json.text(o, "name", ""), files, volume: bound(o, "volume", real(1.0)), visible: bound(o, "visible", .Bool(true)), random: mode == "random", single: mode == "single", silent: json.flag(o, "startsilent") }
+}
+
+/// One drawable object; also used for layers a script creates while running.
+pub fn Layer.read(v: Vfs, o: std.json.Value, mut warnings: Vec<str>) -> Layer needs { std.sys.Fs } fails { Error } {
+    let name = json.text(o, "name", "")
+    let content: Content = .Group
+    if !json.at(o, "text").is_null() {
+        content = .Text(TextLayer {
+            font: json.text(o, "font", "Helvetica"), points: json.num(o, "pointsize", 32.0).to_f32(), padding: json.num(o, "padding", 0.0).to_f32()
+            h_align: json.text(o, "horizontalalign", "left"), v_align: json.text(o, "verticalalign", "top"), value: match json.at(o, "text") { .Str(s) => s.clone(), t => json.text(t, "value", "") }
+        })
+    } else if json.at(o, "particle") is .Str(system) {
+        content = .Particles(ParticleLayer { system: system.clone(), instance: json.at(o, "instanceoverride") })
+    } else if !json.at(o, "image").is_null() {
+        let model = v.json(json.text(o, "image", ""))?
+        let path = json.text(model, "material", "")
+        if path.is_empty() { fail Error { msg: "model has no material" } }
+        let material = Material.load(v, path)?
+        // The layer's colour blend mode blends it with what is behind it (it reads the frame).
+        let mode = json.int(o, "colorBlendMode", 0)
+        if mode != 0 { material.combos.insert("BLENDMODE", mode) }
+        let puppet = json.text(model, "puppet", "")
+        content = if puppet.is_empty() { .Image(material) } else {
+            let moves = [Move { id: json.int(a, "animation", -1), rate: bound(a, "rate", real(1.0)), blend: bound(a, "blend", real(1.0)), additive: json.flag(a, "additive"), visible: bound(a, "visible", .Bool(true)) } for a in list(o, "animationlayers")]
+            .Puppet { material, puppet: PuppetLayer { model: puppet, moves } }
+        }
+    }
+    let effects: Vec<Effect> = []
+    for e in list(o, "effects") {
+        match try { effect(v, e)? } {
+            .Ok(x) => effects.push(x)
+            .Err(err) => warnings.push("layer $name: effect ${json.text(e, "file", "?")} skipped: ${err.msg}")
+        }
+    }
+    let parent = json.int(o, "parent", -1)
+    Layer {
+        id: json.int(o, "id", -1), parent: if parent < 0 { .None } else { .Some(parent) }, attachment: json.text(o, "attachment", "")
+        origin: bound(o, "origin", .Str("0 0 0")), scale: bound(o, "scale", .Str("1 1 1")), angles: bound(o, "angles", .Str("0 0 0"))
+        size: json.vec2(json.at(o, "size"), [0.0, 0.0])
+        // Text lays itself out in its box; only images are anchored by `alignment`.
+        alignment: if content is .Text(_) { [0.0, 0.0] } else { alignment(json.text(o, "alignment", "")) }
+        parallax: bound(o, "parallaxDepth", .Str("0 0")), alpha: bound(o, "alpha", real(1.0)), color: bound(o, "color", .Str("1 1 1"))
+        brightness: json.first(json.at(o, "brightness"), 1.0), visible: bound(o, "visible", .Bool(true)), name, content, effects
+    }
+}
+
+priv fn effect(v: Vfs, o: std.json.Value) -> Effect needs { std.sys.Fs } fails { Error } {
+    let path = json.text(o, "file", "")
+    let file = v.json(path)?
+    let over = list(o, "passes")
+    let passes: Vec<Pass> = []
+    for p in list(file, "passes") {
+        let name = json.text(p, "material", "")
+        // `command: copy` passes and the like carry no material.
+        if name.is_empty() { fail Error { msg: "effect pass has no material" } }
+        let material = Material.load(v, name)?
+        if over.get_view(passes.len()) is .Some(x) { material.override(x) }
+        let binds = [Bind { name: json.text(b, "name", ""), slot: json.int(b, "index", 0).to_u64() } for b in list(p, "bind")]
+        passes.push(Pass { material, target: json.text(p, "target", ""), binds })
+    }
+    let fbos = [Fbo { name: json.text(f, "name", ""), scale: json.num(f, "scale", 1.0).to_f32() } for f in list(file, "fbos")]
+    Effect { name: json.text(file, "name", path), visible: bound(o, "visible", .Bool(true)), passes, fbos }
+}
+
+test "bound values follow user properties" {
+    let props = Props.new()
+    props.map.insert("bg", .Str("2"))
+    props.map.insert("on", .Bool(false))
+    let o = std.json.Value.parse("{\"a\": {\"user\": {\"name\": \"bg\", \"condition\": \"1\"}, \"value\": true}, \"b\": {\"user\": \"on\", \"value\": true}, \"c\": \"1 2 3\"}")?
+    assert !bound(o, "a", .Null).truthy(props)
+    assert !bound(o, "b", .Null).truthy(props)
+    assert bound(o, "c", .Null).vec3(props, [0.0, 0.0, 0.0]) == [1.0, 2.0, 3.0]
+    assert resolve(o, props).get_view("b") is .Some(.Bool(false))
+}
