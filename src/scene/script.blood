@@ -1,0 +1,274 @@
+/// SceneScript: the JavaScript that scenes attach to values, such as a clock's text. The system's
+/// JavaScriptCore runs it, in the world `PRELUDE` sets up. Everything crosses as JSON text, once per
+/// script at load and once per frame.
+namespace pf.scene.script
+
+pub shareable extern service Js {
+    @objc("evaluateScript:") fn eval(ctx: pf.mac.Id, source: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("objectForKeyedSubscript:") fn member(ctx: pf.mac.Id, name: pf.mac.Id) -> pf.mac.Id;
+    @objc("callWithArguments:") fn call(f: pf.mac.Id, args: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("toString") fn show(v: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("exception") fn thrown(ctx: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setException:") fn forget(ctx: pf.mac.Id, v: Option<pf.mac.Id>);
+}
+
+/// A layer a script made; its files may live under `workshop/<id>/`.
+pub struct Created { id: i64, path: str, workshop: str }
+
+priv const NONE: u64 = std.u64.MAX
+
+/// What scripts changed since the last call.
+pub struct Events {
+    /// By script.
+    values: Vec<(u64, std.json.Value)> = []
+    /// Layer, field, value.
+    fields: Vec<(i64, str, std.json.Value)> = []
+    scene: Vec<(str, std.json.Value)> = []
+    created: Vec<Created> = []
+    /// Layer and its new place in the draw order.
+    moves: Vec<(i64, u64)> = []
+}
+
+priv fn Events.add(mut e: Events, text: str) {
+    let v = std.json.Value.parse(text) ?? { return }
+    pf.scene.each_field(pf.scene.json.at(v, "values")) { k, x => { let id = std.num.parse_u64(k) ?? NONE; if id != NONE { e.values.push((id, x.clone())) } } }
+    pf.scene.each_field(pf.scene.json.at(v, "dirty")) { k, fields => {
+        // Ids are never negative; -1 is a layer that does not exist.
+        let id = std.num.parse_i64(k) ?? -1
+        pf.scene.each_field(fields) { name, x => e.fields.push((id, name.clone(), x.clone())) }
+    } }
+    pf.scene.each_field(pf.scene.json.at(v, "scene")) { k, x => e.scene.push((k.clone(), x.clone())) }
+    for c in pf.scene.list(v, "created") { e.created.push(Created { id: pf.scene.json.int(c, "id", 0), path: pf.scene.json.text(c, "path", ""), workshop: pf.scene.json.text(c, "workshop", "") }) }
+    for m in pf.scene.list(v, "moves") { e.moves.push((pf.scene.json.int(m, "id", 0), pf.scene.json.int(m, "index", 0).to_u64())) }
+}
+
+pub struct Host { priv ctx: pf.mac.Id }
+
+pub fn Host.new() -> Host needs { pf.mac.Objc, Js } fails { pf.scene.Error } {
+    let h = Host { ctx: pf.mac.Objc.make(pf.mac.class(c"JSContext")) }
+    match try { h.eval(PRELUDE)? } { .Ok(_) => h, .Err(e) => { pf.mac.Objc.release(h.ctx); fail e } }
+}
+
+pub fn Host.close(move h: Host) needs { pf.mac.Objc } { pf.mac.Objc.release(h.ctx) }
+
+/// The text of a result, or what was thrown.
+priv fn Host.result(h: Host, v: Option<pf.mac.Id>) -> str needs { pf.mac.Objc, Js } fails { pf.scene.Error } {
+    if Js.thrown(h.ctx) is .Some(x) {
+        Js.forget(h.ctx, .None)
+        fail pf.scene.Error { msg: "script: ${shown(x)}" }
+    }
+    match v { .Some(x) => shown(x), .None => "" }
+}
+
+priv fn shown(v: pf.mac.Id) -> str needs { pf.mac.Objc, Js } { match Js.show(v) { .Some(s) => pf.mac.text(s), .None => "" } }
+
+priv fn Host.eval(h: Host, source: str) -> str needs { pf.mac.Objc, Js } fails { pf.scene.Error } {
+    let s = pf.mac.string(source)
+    defer pf.mac.Objc.release(s)
+    h.result(Js.eval(h.ctx, s))?
+}
+
+priv fn Host.call(h: Host, name: str, args: Vec<str>) -> str needs { pf.mac.Objc, Js } fails { pf.scene.Error } {
+    let list = pf.mac.Objc.make(pf.mac.class(c"NSMutableArray"))
+    defer pf.mac.Objc.release(list)
+    for a in args { let s = pf.mac.string(a); pf.mac.Objc.add(list, s); pf.mac.Objc.release(s) }
+    let n = pf.mac.string(name)
+    defer pf.mac.Objc.release(n)
+    h.result(Js.call(Js.member(h.ctx, n), list))?
+}
+
+/// Replaces the scripts' view of the layers, given in draw order.
+pub fn Host.set_layers(h: Host, layers: str) needs { pf.mac.Objc, Js } fails { pf.scene.Error } { let _ = h.call("__lw_layers", [layers.clone()])? }
+
+/// Starts script `id` and adds what its start changed to `out`.
+pub fn Host.start(h: Host, id: u64, s: pf.scene.Script, props: std.json.Value, value: std.json.Value, mut out: Events) needs { pf.mac.Objc, Js } fails { pf.scene.Error } {
+    let source = module(s.source)?
+    let _ = h.eval("__lw_begin(${s.layer}, ${std.json.encode(if props.is_object() { props.encode() } else { "{}" })})")?
+    out.add(h.eval("__lw_register($id, $source, ${s.layer}, ${std.json.encode(s.field)}, ${std.json.encode(value.encode())})")?)
+}
+
+/// Runs every script for one frame; `input` is what `__lw_frame` reads.
+pub fn Host.frame(h: Host, input: str) -> Events needs { pf.mac.Objc, Js } fails { pf.scene.Error } {
+    let e = Events {}
+    e.add(h.call("__lw_frame", [input.clone()])?)
+    e
+}
+
+/// Whether some script wants to run each frame.
+pub fn Host.animated(h: Host) -> bool needs { pf.mac.Objc, Js } { (h.call("__lw_animated", []) ?? "") == "yes" }
+
+/// What scripts printed or threw since the last call.
+pub fn Host.log(h: Host) -> Vec<str> needs { pf.mac.Objc, Js } { std.json.decode<Vec<str>>(h.call("__lw_take_log", []) ?? "[]") ?? [] }
+
+// JavaScriptCore has no public way to run a module, so a module becomes a function that returns an
+// object with a getter for each export.
+
+priv fn bad(msg: str) -> pf.scene.Error { pf.scene.Error { msg: "script: $msg" } }
+priv fn wordy(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 128 }
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// The position after the string, template, comment or regular expression at `i`, or `i` if none starts there.
+priv fn skip(s: str, i: u64, last: u8) -> u64 {
+    let c = s.byte(i)
+    let n = s.len()
+    let k = i + 1
+    if c == '/' && k < n && s.byte(k) == '/' { while k < n && s.byte(k) != '\n' { k += 1 }; return k }
+    if c == '/' && k < n && s.byte(k) == '*' {
+        k += 2
+        while k < n && !(s.byte(k) == '/' && s.byte(k - 1) == '*') { k += 1 }
+        return std.num.min(k + 1, n)
+    }
+    if c == '/' {
+        // A division follows a value; anything else starts a pattern.
+        if wordy(last) || last == ')' || last == ']' || last == '}' { return i }
+        let class = false
+        while k < n && (class || s.byte(k) != '/') {
+            match s.byte(k) { '\\' => k += 1, '[' => class = true, ']' => class = false, '\n' => { return i }, _ => {} }
+            k += 1
+        }
+        return std.num.min(k + 1, n)
+    }
+    if c != '"' && c != '\'' && c != '`' { return i }
+    while k < n && s.byte(k) != c {
+        if s.byte(k) == '\\' { k += 1 } else if c == '`' && s.byte(k) == '$' && k + 1 < n && s.byte(k + 1) == '{' {
+            let depth: u64 = 1
+            k += 2
+            while k < n && depth > 0 {
+                let to = skip(s, k, '(')
+                if to > k { k = to; continue }
+                match s.byte(k) { '{' => depth += 1, '}' => depth -= 1, _ => {} }
+                k += 1
+            }
+            continue
+        }
+        k += 1
+    }
+    std.num.min(k + 1, n)
+}
+
+/// The words, strings and signs from `i` on, up to `;` or the end of the statement's names.
+priv fn token(s: str, mut i: u64) -> str {
+    loop {
+        while i < s.len() && blank(s.byte(i)) { i += 1 }
+        if i + 1 < s.len() && s.byte(i) == '/' && (s.byte(i + 1) == '/' || s.byte(i + 1) == '*') { i = skip(s, i, '('); continue }
+        break
+    }
+    if i >= s.len() { return "" }
+    let from = i
+    if wordy(s.byte(i)) { while i < s.len() && wordy(s.byte(i)) { i += 1 } } else { i = std.num.max(skip(s, i, 'x'), i + 1) }
+    s[from..i].clone()
+}
+
+/// `a, b as c }` as pairs of names.
+priv fn names(s: str, mut i: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    loop {
+        let a = token(s, mut i)
+        if a.is_empty() || a == "}" { return out }
+        if a == "," { continue }
+        let b = a.clone()
+        let save = i
+        if token(s, mut i) == "as" { b = token(s, mut i) } else { i = save }
+        out.push((a, b))
+    }
+}
+
+/// `source` as an expression that gives the module's exports.
+pub fn module(source: str) -> str fails { pf.scene.Error } {
+    let out = "(() => { 'use strict';\n"
+    let exports: Vec<(str, str)> = []
+    let i: u64 = 0
+    let copied: u64 = 0
+    let last: u8 = ';'
+    let depth: i64 = 0
+    while i < source.len() {
+        let c = source.byte(i)
+        if blank(c) { i += 1; continue }
+        let to = skip(source, i, last)
+        if to > i { if c != '/' || (source.byte(i + 1) != '/' && source.byte(i + 1) != '*') { last = 'x' }; i = to; continue }
+        if !wordy(c) {
+            match c { '{' | '(' | '[' => depth += 1, '}' | ')' | ']' => depth -= 1, _ => {} }
+            last = c
+            i += 1
+            continue
+        }
+        let from = i
+        while i < source.len() && wordy(source.byte(i)) { i += 1 }
+        let word = source[from..i]
+        // `return /x/` starts a pattern.
+        let member = last == '.'
+        last = if word == "return" || word == "typeof" || word == "case" { '(' } else { 'x' }
+        if depth != 0 || member || (word != "export" && word != "import") { continue }
+        out.push(source[copied..from])
+        let at = i
+        let first = token(source, mut at)
+        if word == "import" {
+            let whole = ""
+            let star = ""
+            let some: Vec<(str, str)> = []
+            let t = first
+            while !t.is_empty() && t != "from" && !(t.byte(0) == '"' || t.byte(0) == '\'') {
+                if t == "*" { let _ = token(source, mut at); star = token(source, mut at) } else if t == "{" { some = names(source, mut at) } else if t != "," { whole = t }
+                t = token(source, mut at)
+            }
+            if t == "from" { t = token(source, mut at) }
+            if t.len() < 2 { fail bad("import without a module") }
+            let from_ = "__lw_import($t)"
+            if !whole.is_empty() { some.push(("default", whole)) }
+            if !star.is_empty() { out.push("const $star = $from_;") }
+            for n in some { out.push("const ${n.1} = $from_.${n.0};") }
+            if star.is_empty() && some.is_empty() { out.push("$from_;") }
+            i = at
+        } else if first == "{" {
+            exports.append_move(names(source, mut at))
+            i = at
+        } else if first == "default" {
+            exports.push(("__default", "default"))
+            out.push("const __default = ")
+            i = at
+        } else {
+            let name = token(source, mut at)
+            if first == "async" { name = token(source, mut at) }
+            if name == "*" { name = token(source, mut at) }
+            // shortcut: of `export let a, b` only `a` is exported; list all if a scene does that.
+            exports.push((name.clone(), name))
+        }
+        copied = i
+    }
+    out.push(source[copied..])
+    out.push("\n;return {")
+    for e in exports { out.push(" get ${e.1}() { return ${e.0}; },") }
+    out.push(" }; })()")
+    out
+}
+
+test "modules become expressions" {
+    let m = module("'use strict';\nimport * as M from 'WEMath';\nimport {a as b} from \"WEColor\"\n// export let no = 1;\nexport let x = 'export y', r = /[/']/;\nexport function update(v) { return `$${v + '}'}`; }\nexport { x as z };")?
+    assert m.contains("const M = __lw_import('WEMath');")
+    assert m.contains("const b = __lw_import(\"WEColor\").a;")
+    assert m.contains("// export let no") && m.contains("'export y'") && !m.contains("export function")
+    assert m.contains("get x() { return x; }") && m.contains("get z() { return x; }") && m.contains("get update()")
+}
+
+priv fn begin(mut e: Events, h: Host, id: u64, field: str, source: str, value: str) needs { pf.mac.Objc, Js } {
+    let s = pf.scene.Script { layer: 7, field: field.clone(), source: source.clone(), props: std.json.Value.parse("{\"d\":\"-\"}") ?? .Null }
+    assert (try { h.start(id, s, s.props, .Str(value.clone()), mut e)? }) is .Ok(_)
+}
+
+test "scripts run, read their settings and report changes" {
+    provide { pf.mac.Objc, Js } {
+        pf.mac.pooled() {
+            let h = Host.new() ?? { assert false; return }
+            let _ = try { h.set_layers("[{\"id\":7,\"name\":\"clock\",\"origin\":\"10 20 0\",\"scale\":\"1 1 1\",\"angles\":\"0 0 0\",\"color\":\"1 1 1\",\"alpha\":1,\"visible\":true}]")? }
+            let e = Events {}
+            begin(mut e, h, 0, "text", "export var p = createScriptProperties().addText({ name: 'd', value: ':' }).finish();\nexport function update(v) { return 'a' + p.d + 'b'; }", "x")
+            begin(mut e, h, 1, "scale", "export function update(v) { return v.multiply(2); }", "1 2 3")
+            begin(mut e, h, 2, "alpha", "export function init() { thisScene.bloomstrength = 3; thisLayer.origin = new Vec3(1, 2, 3); }\nexport function update() { throw new Error('boom'); }", "1")
+            assert e.values.len() == 3 && e.scene.len() == 1 && e.fields.len() == 1
+            let f = h.frame("{\"time\":1,\"dt\":0.03,\"tod\":0.5,\"screen\":[1920,1080],\"canvas\":[1920,1080],\"cursor\":[0,0],\"cursorWorld\":[0,0],\"down\":false,\"left\":[1],\"right\":[0]}") ?? { assert false; return }
+            assert f.values.len() == 2 && f.values[0].1 == .Str("a-b") && f.values[1].1 == .Str("2 4 6")
+            assert h.log().any({ l => l.contains("boom") }) && h.animated()
+            h.close()
+        }
+    }
+}
