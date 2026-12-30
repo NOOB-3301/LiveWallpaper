@@ -1,0 +1,412 @@
+/// Valve's SteamCMD: running it, understanding it, signing in to it.
+///
+/// It runs in a terminal of its own, because it only asks for a password in one. The password and the Steam
+/// Guard code go from the window to that terminal and nowhere else: never into an argument, the
+/// environment, a file or a message.
+namespace pf.app
+
+/// What a line of its output means.
+@derive(Eq)
+pub enum Heard { SignedIn, Fetching, Updating, Percent { part: f64 }, Success { path: str }, Refused { why: Oops } }
+
+pub fn has(text: str, words: [str]) -> bool { for w in words { if text.contains(w) { return true } }; false }
+
+pub fn hear(raw: str) -> Option<Heard> {
+    let line = raw.trim()
+    let t = line.lower()
+    if t.contains("bad cpu type") { return .Some(.Refused { why: .NoRosetta }) }
+    if t.contains("downloaded item") { return .Some(.Success { path: quoted(line) }) }
+    if t.contains("rate limit exceeded") { return .Some(.Refused { why: .Slow }) }
+    let trying = t.contains("logging in user")
+    if has(t, ["no cached credentials", "password:", "invalid password", "login failure", "two-factor", "steam guard", "steam mobile app", "not logged on"]) || (trying && t.contains("failed")) {
+        return .Some(.Refused { why: .SignIn })
+    }
+    if has(t, ["logged in ok", "waiting for user info...ok"]) || (trying && t.ends_with("ok")) { return .Some(.SignedIn) }
+    if t.starts_with("error!") { return .Some(.Refused { why: reason(line) }) }
+    if t.contains("downloading item") { return .Some(.Fetching) }
+    if has(t, ["checking for available updates", "downloading update", "verifying installation", "extracting package"]) { return .Some(.Updating) }
+    if (try { t.find("progress:")? }) is .Ok(i) {
+        let rest = t[i + 9..t.len()].trim()
+        let n: u64 = 0
+        while n < rest.len() && ((rest.byte(n) >= 48 && rest.byte(n) <= 57) || rest.byte(n) == 46) { n += 1 }
+        if (try { std.num.parse_f64(rest[0..n])? }) is .Ok(p) { return .Some(.Percent { part: std.f64.clamp(p / 100.0, 0.0, 1.0) }) }
+    }
+    .None
+}
+
+/// `ERROR! Download item 123 failed (No subscription).`
+priv fn reason(line: str) -> Oops {
+    let t = line.lower()
+    if t.contains("download item") && t.contains(" failed") && inside(line) is .Some(why) {
+        return match why.lower() {
+            "failure" | "access denied" | "no subscription" => .NotOwned
+            "no connection" => .Network { why: "SteamCMD lost its connection to Steam" }
+            "timeout" => .TimedOut
+            "file not found" => .NotFound
+            _ => .Tool { why: why.clone() }
+        }
+    }
+    if t.contains("timeout downloading item") { return .TimedOut }
+    .Tool { why: tidy(line) }
+}
+
+/// What stands between the last pair of brackets.
+priv fn inside(line: str) -> Option<str> {
+    let (a, b) = (line.rfind("(") ?? line.len(), line.rfind(")") ?? 0)
+    if a + 1 < b { .Some(line[a + 1..b].trim()) } else { .None }
+}
+
+/// The folder in `Success. Downloaded item 123 to "/…" (5 bytes)`, or nothing.
+priv fn quoted(line: str) -> str {
+    let parts = line.split("\"")
+    if parts.len() >= 3 && parts[1].starts_with("/") { parts[1].clone() } else { "" }
+}
+
+/// Text without terminal codes and other bytes that cannot be shown.
+pub fn bare(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 27 {
+            i += 1
+            if i < b.len() && b[i] == 91 { i += 1; while i < b.len() && (b[i] < 64 || b[i] > 126) { i += 1 } }
+            i += 1
+            continue
+        }
+        if b[i] >= 32 && b[i] != 127 || b[i] == 10 || b[i] == 13 { out.push(b[i]) }
+        i += 1
+    }
+    text_of(out)
+}
+
+priv fn tidy(line: str) -> str {
+    let t = bare(line).trim()
+    let n = std.num.min(t.len(), 200)
+    while n > 0 && n < t.len() && t.byte(n) >= 128 && t.byte(n) < 192 { n -= 1 }
+    t[0..n].clone()
+}
+
+priv fn last_part(l: str) -> str from {} {
+    let from: u64 = 0
+    for i in 0..l.len() { if l.byte(i) == 13 { from = i + 1 } }
+    l[from..l.len()].trim_end().clone()
+}
+
+/// The lines in the last 2000 bytes of output; a carriage return draws a line again.
+priv fn recent(text: str) -> Vec<str> from {} {
+    let t = bare(text).replace("\r\n", "\n")
+    let from = if t.len() > 2000 { t.len() - 2000 } else { 0 }
+    while from < t.len() && t.byte(from) >= 128 && t.byte(from) < 192 { from += 1 }
+    let out: Vec<str> = []
+    let end = t[from..t.len()].clone()
+    let lines = end.split("\n")
+    for i in 0..lines.len() { out.push(last_part(lines[i])) }
+    out
+}
+
+// ---- running a command ----------------------------------------------------------------------------------
+
+pub struct Limits { idle: f64 = 120.0, updating: f64 = 600.0, hard: f64 = 1000000000.0 }
+
+pub struct Run { result: Option<Heard> = .None, status: Option<u32> = .None, last: str = "", bad: str = "", late: bool = false, cancelled: bool = false }
+pub fn Run.detail(r: Run) -> str { if r.bad.is_empty() { r.last.clone() } else { r.bad.clone() } }
+
+priv fn seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000000.0 }
+
+/// The app's own copy of SteamCMD keeps its login in the app's folder; one that the user installed keeps
+/// using theirs.
+priv fn place(path: str) -> pty.SpawnOptions needs { pf.core.Where, std.sys.Fs } {
+    let set: Vec<(str, str)> = [("TERM", "dumb")]
+    if path == own_tool() { let _ = try { std.sys.Fs.make_dir_all(steam_home())? }; set.push(("HOME", steam_home())) }
+    pty.SpawnOptions { env: .Overlay { set, unset: ["STEAM_PASSWORD"] }, size: pty.WinSize.new(24, 200), cwd: pf.core.support() }
+}
+
+pub fn tools_folder() -> str needs { pf.core.Where } { "${pf.core.support()}/SteamCMD" }
+pub fn own_tool() -> str needs { pf.core.Where } { "${tools_folder()}/steamcmd.sh" }
+pub fn steam_home() -> str needs { pf.core.Where } { "${pf.core.support()}/SteamHome" }
+pub fn staging() -> str needs { pf.core.Where } { "${pf.core.Where.home()}/Library/Caches/LiveWallpaperSteam" }
+
+/// Runs SteamCMD to its end. `line` sees every line; `grew` is asked twice a second whether files have grown,
+/// which counts as a sign of life. Ends it after a decisive line: on macOS it may never leave by itself.
+pub fn run_tool(path: str, args: [str], limits: Limits, cancel: std.sync.Atomic<bool>, enough: bool, line: |str, Option<Heard>| -> (), grew: || -> bool) -> Run
+    needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, pf.core.Where } fails { std.sys.IoError } {
+    let r = Run {}
+    if cancel.load(.Acquire) { r.cancelled = true; return r }
+    let p = pty.Pty.spawn(path, args, place(path))?
+    let raw = std.bytes.Bytes.new()
+    let rest = ""
+    let (began, alive, asked) = (seconds(), seconds(), seconds())
+    let decided: Option<f64> = .None
+    let updating = false
+    loop {
+        raw.clear()
+        let got = try { p.read_within(mut raw, std.time.millis(500))? }
+        let now = seconds()
+        if raw.len() > 0 {
+            alive = now
+            rest = "$rest${text_of(raw.view_of())}"
+            let lines = rest.replace("\r", "\n").split("\n")
+            rest = lines.pop() ?? ""
+            for l in lines {
+                if l.trim().is_empty() { continue }
+                r.last = tidy(l)
+                if has(l.lower(), ["error", "fail"]) { r.bad = r.last.clone() }
+                let h = hear(bare(l))
+                line(l, h.clone())
+                let .Some(what) = h else { continue }
+                if what is .Updating { updating = true }
+                if what is .SignedIn { updating = false }
+                let decisive = match what { .Success { .. } => true, .Refused { .. } => true, .SignedIn => enough, _ => false }
+                if decisive && r.result is .None {
+                    // After some answers it would only wait for somebody at the keyboard.
+                    let hopeless = what is .Refused { why: .SignIn } || what is .Refused { why: .NoRosetta } || what is .Refused { why: .Slow }
+                    decided = .Some(if hopeless { now - 60.0 } else { now })
+                    r.result = .Some(what.clone())
+                }
+            }
+            // A question has no end of line.
+            let ask = bare(rest).trim().lower()
+            if r.result is .None && ask.ends_with(":") && has(ask, ["password", "code", "guard"]) { r.result = .Some(.Refused { why: .SignIn }); break }
+        }
+        if now - asked >= 0.5 { asked = now; if grew() { alive = now } }
+        if cancel.load(.Acquire) { r.cancelled = true; break }
+        if decided is .Some(at) && now - at >= 5.0 { break }
+        if decided is .None && (now - alive >= (if updating { limits.updating } else { limits.idle }) || now - began >= limits.hard) { r.late = true; break }
+        if p.is_eof() { break }
+        if got is .Err(e) && !(e.kind is .TimedOut) { break }
+    }
+    let over = p.is_eof()
+    let status = if over { p.close() } else { p.kill_and_close() }
+    r.status = status.code()
+    r
+}
+
+/// What came of a download: the folder SteamCMD named, which may be nothing.
+pub fn Run.download(r: Run) -> Result<str, Oops> {
+    if r.cancelled { return .Err(.Cancelled) }
+    match r.result { .Some(.Refused { why }) => return .Err(why.clone()), .Some(.Success { path }) => return .Ok(path.clone()), _ => {} }
+    if r.late { return .Err(.TimedOut) }
+    if r.status == .Some(0) { .Ok("") } else { .Err(.Tool { why: r.detail() }) }
+}
+
+// ---- signing in -----------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum CodeFrom { Email, Phone, Unsure }
+
+@derive(Eq)
+pub enum Step { Starting, Working { text: str }, Code { from_: CodeFrom, wrong: bool }, Approve, Odd { lines: str } }
+
+@derive(Eq)
+pub enum Login { In, Rosetta, Cancelled, Failed { title: str, message: str } }
+
+@derive(Eq)
+priv enum Ask { Nothing, Password, Code { from_: CodeFrom }, Approve, BadPassword, BadCode, Slow, In, Failed { why: str }, Rosetta }
+
+priv fn word(text: str, w: str) -> bool {
+    for part in text.replace("\n", " ").replace(".", " ").replace(",", " ").split(" ") { if part == w { return true } }
+    false
+}
+
+/// What the end of the conversation asks for. The first that fits counts.
+priv fn read_ask(text: str) -> Ask {
+    let lines = recent(text)
+    let t = std.text.join(lines, "\n").lower()
+    if t.contains("bad cpu type") { return .Rosetta }
+    if has(t, ["rate limit exceeded", "too many login failures", "too many retries"]) { return .Slow }
+    if t.contains("invalid password") { return .BadPassword }
+    let code = t.contains("code") || t.contains("steam guard")
+    if has(t, ["two-factor code mismatch", "invalid login auth code"]) || (code && has(t, ["wrong", "invalid", "mismatch", "expired", "incorrect"])) { return .BadCode }
+    if has(t, ["logged in ok", "waiting for user info...ok"]) { return .In }
+    if has(t, ["confirm the login in the steam mobile app", "waiting for confirmation", "check your phone"]) || (t.contains("approve") && has(t, ["sign in", "login", "log in"]) && word(t, "app")) { return .Approve }
+    let last = last_line(lines)
+    if asks_code(text) {
+        return .Code { from_: if has(t, ["email", "e-mail", "sent to"]) { .Email } else if has(t, ["mobile", "authenticator", "two-factor"]) || word(t, "app") { .Phone } else { .Unsure } }
+    }
+    if last.ends_with(":") && last.trim_matches(":").trim_end().ends_with("password") { return .Password }
+    for i in 0..lines.len() {
+        let l = lines[lines.len() - 1 - i]
+        let low = l.lower()
+        if low.contains("failed") && inside(l) is .Some(why) { return .Failed { why } }
+        if (try { low.find("login failure: ")? }) is .Ok(n) { return .Failed { why: l[n + 15..l.len()].trim() } }
+        if low.starts_with("error!") { return .Failed { why: l[6..l.len()].trim() } }
+    }
+    .Nothing
+}
+
+pub shareable extern service Term {
+    fn get(fd: i32, @ptr mut state: [u8]) -> i32 = "tcgetattr"
+    fn set(fd: i32, when: i32, @ptr state: [u8]) -> i32 = "tcsetattr"
+}
+
+/// Makes the terminal stop repeating what is typed, and says whether it has.
+priv fn quiet_terminal(p: pty.Pty) -> bool needs { pty.PtySys, Term } {
+    let .Some(fd) = p.wait_handle().as_raw_fd() else { return false }
+    // macOS `struct termios` is 72 bytes; the lowest byte of `c_lflag` is byte 24, ECHO is 0x08 and ECHONL 0x10.
+    let state = [0u8; 72]
+    if Term.get(fd, mut state) != 0 { return false }
+    state[24] = state[24] & 0xe7
+    let _ = Term.set(fd, 0, state)
+    Term.get(fd, mut state) == 0 && state[24] & 0x08 == 0
+}
+
+priv fn last_line(lines: Vec<str>) -> str from {} {
+    let last = ""
+    for l in lines { if !l.is_empty() { last = l.lower() } }
+    last
+}
+
+priv fn asks_code(text: str) -> bool { has(last_line(recent(text)), ["steam guard code", "two-factor code", "enter the code", "enter your code"]) }
+
+/// Nothing is sent while the terminal would show it.
+priv fn send_secret(mut p: pty.Pty, mut secret: Vec<u8>) -> bool needs { pty.PtySys, std.os.Libc, Term } {
+    secret.push(10)
+    let sent = quiet_terminal(p) && (try { p.write_all(secret)? }) is .Ok(_)
+    for i in 0..secret.len() { secret[i] = 0 }
+    secret = []
+    sent
+}
+
+/// Signs in. `codes` brings what is typed when a code is asked for; `say` hears each step.
+pub fn sign_in(path: str, user: str, password: str, codes: std.sync.Channel<Vec<u8>>, cancel: std.sync.Atomic<bool>, say: |Step| -> ()) -> Login
+    needs { pty.PtySys, std.os.Libc, Term, std.sys.Clock, std.sys.Fs, pf.core.Where } { sign_in_with(path, ["+login", user.clone(), "+quit"], password, codes, cancel, say) }
+
+priv fn sign_in_with(path: str, args: [str], password: str, codes: std.sync.Channel<Vec<u8>>, cancel: std.sync.Atomic<bool>, say: |Step| -> ()) -> Login
+    needs { pty.PtySys, std.os.Libc, Term, std.sys.Clock, std.sys.Fs, pf.core.Where } {
+    let failed_start: Login = .Failed { title: "The Steam tool stopped unexpectedly", message: "Steam’s tool could not be started." }
+    let started = try { pty.Pty.spawn(path, args, place(path))? }
+    let .Ok(p) = move started else { return failed_start }
+    // Old answers must not reach a new question.
+    while codes.try_recv() is .Ok(_) {}
+    let secret = std.bytes.of_str(password)
+    let hidden = password
+    let raw = std.bytes.Bytes.new()
+    let window = ""
+    let (asked, waiting) = (false, false)
+    // Whether it reads yet: after a refusal its question can come a moment later than its answer.
+    let ready = false
+    let sent: u64 = 0
+    let approving = false
+    let asker: CodeFrom = .Unsure
+    let (quiet, since) = (seconds(), seconds())
+    let shown: Step = .Starting
+    say(.Starting)
+    let done: Login = .Cancelled
+    loop {
+        if cancel.load(.Acquire) { break }
+        raw.clear()
+        let got = try { p.read_within(mut raw, std.time.millis(300))? }
+        let now = seconds()
+        let next: Option<Step> = .None
+        if raw.len() > 0 {
+            quiet = now
+            // Whatever it repeats of the password is gone before anything else reads it.
+            window = "$window${text_of(raw.view_of())}"
+            if !hidden.is_empty() { window = window.replace(hidden, "••••") }
+            match read_ask(window) {
+                .Nothing => { if shown is .Odd { .. } { next = .Some(.Working { text: "Signing in…" }) } }
+                .Rosetta => { done = .Rosetta; break }
+                .Slow => { done = .Failed { title: "Steam is asking you to wait", message: "Too many sign-in attempts. Wait about 30 minutes before trying again." }; break }
+                .BadPassword => { done = wrong_password(); break }
+                .Failed { why } => { done = .Failed { title: "Steam sign-in failed", message: "Steam said: $why" }; break }
+                .In => { done = .In; break }
+                .Password => {
+                    // Asking twice means that the first was wrong.
+                    if asked { done = wrong_password(); break }
+                    asked = true
+                    window = ""
+                    if !send_secret(mut p, mut secret) { done = failed_start.clone(); break }
+                    next = .Some(.Working { text: "Signing in…" })
+                }
+                .Code { from_ } => { ready = true; if !waiting { waiting = true; asker = if from_ == .Unsure { asker } else { from_ }; since = now; next = .Some(.Code { from_: asker, wrong: sent > 0 }) } }
+                .Approve => { if !approving { approving = true; since = now; next = .Some(.Approve) } }
+                .BadCode => {
+                    if sent >= 3 { done = .Failed { title: "That Steam Guard code didn’t work", message: "Enter the newest code. Codes from the Steam Mobile app change every 30 seconds." }; break }
+                    waiting = true
+                    since = now
+                    ready = asks_code(window)
+                    window = ""
+                    next = .Some(.Code { from_: asker, wrong: true })
+                }
+            }
+        }
+        if waiting && (ready || now - since >= 3.0) && codes.try_recv() is .Ok(typed) {
+            let code = typed
+            waiting = false
+            ready = false
+            sent += 1
+            window = ""
+            quiet = now
+            if !send_secret(mut p, mut code) { done = failed_start.clone(); break }
+            next = .Some(.Working { text: "Checking the code…" })
+        }
+        let limit = if waiting { 300.0 } else if approving { 120.0 } else { 300.0 }
+        if now - (if waiting || approving { since } else { quiet }) >= limit { done = .Failed { title: "Steam Guard timed out", message: "No code or approval arrived in time. Start again." }; break }
+        if !waiting && !approving && now - quiet >= 20.0 { next = .Some(.Odd { lines: tail(window) }) }
+        if next is .Some(n) && n != shown { shown = n.clone(); say(n.clone()) }
+        if p.is_eof() || (got is .Err(e) && !(e.kind is .TimedOut)) {
+            let ends = tail(window).split("\n")
+            let last = ends.pop() ?? ""
+            done = .Failed { title: "Steam sign-in failed", message: if last.is_empty() { "Steam’s tool stopped." } else { "Steam said: $last" } }
+            break
+        }
+    }
+    for i in 0..secret.len() { secret[i] = 0 }
+    if done == .In {
+        // It writes the login down on its way out, so it gets ten seconds to leave.
+        let end = seconds() + 10.0
+        while !p.is_eof() && seconds() < end { raw.clear(); let _ = try { p.read_within(mut raw, std.time.millis(300))? } }
+    }
+    let _ = if p.is_eof() { p.close() } else { p.kill_and_close() }
+    done
+}
+
+priv fn wrong_password() -> Login { .Failed { title: "Steam didn’t accept that password", message: "Check the password and try again. After several wrong tries Steam makes you wait." } }
+
+priv fn tail(text: str) -> str {
+    let lines: Vec<str> = [l.clone() for l in recent(text) if !l.trim().is_empty()]
+    while lines.len() > 6 { let _ = lines.remove(0) ?? "" }
+    std.text.join(lines, "\n")
+}
+
+test "lines of SteamCMD" {
+    assert hear("Success. Downloaded item 3345509823 to \"/a b/3345509823\" (12 bytes)") == .Some(.Success { path: "/a b/3345509823" })
+    assert hear("ERROR! Download item 3345509823 failed (No subscription).") == .Some(.Refused { why: .NotOwned })
+    assert hear("ERROR! Download item 3345509823 failed (Weird).") == .Some(.Refused { why: .Tool { why: "Weird" } })
+    assert hear("Logging in user 'x' to Steam Public...OK") == .Some(.SignedIn)
+    assert hear(" Update state (0x61) downloading, progress: 42.50 (1 / 2)") == .Some(.Percent { part: 0.425 })
+    assert hear("Loading Steam API...OK") is .None
+    assert bare("\u{1b}[1;32mhi\u{1b}[0m") == "hi"
+}
+
+const FAKE: str = "#!/bin/sh\nif [ \"$$1\" = \"+slow\" ]; then echo 'Downloading item 1'; sleep 30; exit 0; fi\nif [ \"$$1\" = \"+get\" ]; then echo 'Logging in user x to Steam Public...OK'; echo 'Success. Downloaded item 3345509823 to \"/tmp/x\" (5 bytes)'; exit 0; fi\nprintf 'password: '\nread p\nstty -a | grep -q ' -echo ' || { echo 'FAILED (Echo)'; exit 5; }\nif [ \"$$p\" != \"hunter2\" ]; then echo 'FAILED (Invalid Password)'; exit 5; fi\nprintf '\\nThis computer has not been authenticated. A code was sent to your email.\\nSteam Guard code:'\nread c\nif [ \"$$c\" != \"ABCDE\" ]; then printf '\\nInvalid Login Auth Code\\n'; sleep 1; printf 'Steam Guard code:'; read c; fi\nif [ \"$$c\" = \"ABCDE\" ]; then echo; echo 'Waiting for user info...OK'; exit 0; fi\nexit 5\n"
+
+test "a password, a wrong code, then the right one" {
+    provide { std.sys.SystemEnv, pty.PtySys, std.os.Libc, Term, std.sys.Clock.Live, std.sys.SystemFs, pf.core.Me, pf.core.TestHome } {
+        let dir = std.r#test.TempDir.with_prefix("steam")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(pf.core.support())?
+        let path = "${dir.path()}/steamcmd.sh"
+        std.sys.Fs.write(path, std.bytes.of_str(FAKE))?
+        // Run through a shell, so the file needs no permission of its own.
+        let run = "${dir.path()}/run"
+        std.sys.Fs.symlink("/bin/sh", run)?
+        let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let codes: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        let steps: Vec<Step> = []
+        let out = sign_in_with(run, [path.clone()], "hunter2", codes, never) { s =>
+            if s is .Code { wrong, .. } { let _ = codes.send(std.bytes.of_str(if wrong { "ABCDE" } else { "WRONG" })) }
+            steps.push(s.clone())
+        }
+        assert out == .In
+        assert steps.contains(.Code { from_: .Email, wrong: false }) && steps.contains(.Code { from_: .Email, wrong: true })
+        let bad = sign_in_with(run, [path.clone()], "nope", codes, never) { _ => {} }
+        std.sync.Channel.release(move codes)
+        assert bad is .Failed { .. }
+        let r = run_tool(run, [path.clone(), "+get"], Limits {}, never, false, { _, _ => {} }, { => false })?
+        assert r.download() == .Ok("/tmp/x")
+        let late = run_tool(run, [path.clone(), "+slow"], Limits { idle: 1.0 }, never, false, { _, _ => {} }, { => false })?
+        assert late.download() == .Err(.TimedOut)
+    }
+}

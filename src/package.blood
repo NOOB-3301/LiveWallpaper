@@ -3,7 +3,7 @@
 Package {
     name: "pf"
     version: "8.0.0"
-    deps: [Dep { name: "lz4", source: .Blood }]
+    deps: [Dep { name: "lz4", source: .Blood }, Dep { name: "pty", source: .Blood, allow_ffi: true }]
     ffi: Ffi {
         symbols: ["*"]
         macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "CoreText", "ImageIO", "JavaScriptCore", "CoreMedia", "CoreVideo", "AVFoundation", "QuartzCore", "AppKit", "CoreAudio", "IOKit"] }

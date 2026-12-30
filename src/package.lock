@@ -9,5 +9,15 @@ Lock {
       hash: "blake3:86c47c4816531f9432cbe6f105aa520f59c1a99865b19c42318f41d57abf9533"
       path: "pkg/lz4"
     }
+    LockedDep {
+      name: "pty"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:f3591d5776612f440566680ff7c0b8040a167819b6704875838a60a6f6ab90dd"
+      path: "pkg/pty"
+      allow_ffi: true
+    }
   ]
 }
