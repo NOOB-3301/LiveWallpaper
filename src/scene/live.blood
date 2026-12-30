@@ -31,7 +31,7 @@ priv fn triple(v: std.json.Value) -> str {
 }
 
 /// Starts the scene's scripts. One that fails becomes a warning; the scene keeps the stored value.
-fn Engine.start_scripts(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } fails { Error } {
+fn Engine.start_scripts(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } fails { Error } {
     if e.scene.scripts.is_empty() { return }
     let host = script.Host.new()?
     host.set_layers(e.script_layers())?
@@ -52,7 +52,7 @@ fn Engine.start_scripts(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.
 }
 
 /// Runs every script once and applies what changed. `size` is the first screen's, in pixels.
-fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } {
     let .Some(host) = e.host else { return }
     let v = e.view(size[0], size[1])
     let w = std.json.Writer.new()
@@ -68,6 +68,13 @@ fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys
     w.field_bool("down", now.down)
     w.field("left", e.audio[0])
     w.field("right", e.audio[1])
+    w.key("videos")
+    w.begin_object()
+    for i in 0..e.drawn.len() {
+        if e.drawn[i].image == NONE { continue }
+        for m in e.images[e.drawn[i].image].movie { w.key("${e.scene.layers[i].id}"); w.begin_array(); w.f64(m.time); w.bool(m.playing); w.end_array() }
+    }
+    w.end_object()
     w.end_object()
     match try { host.frame(w.finish())? } {
         .Ok(events) => { for l in host.log() { if e.warnings.len() < 256 { e.warnings.push(l.clone()) } }; e.obey(events) }
@@ -78,7 +85,7 @@ fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys
 fn Engine.stop_scripts(mut e: Engine) needs { pf.mac.Objc } { if std.mem.replace(mut e.host, .None) is .Some(h) { h.close() } }
 
 /// Sets a user property and prepares the scene again.
-pub fn Engine.set_property(mut e: Engine, name: str, value: std.json.Value) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+pub fn Engine.set_property(mut e: Engine, name: str, value: std.json.Value) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } {
     e.props.map.insert(name.clone(), value.clone())
     e.rebuild()
     e.sync_scripts()
@@ -106,6 +113,9 @@ priv fn Engine.script_layers(e: Engine) -> str {
         w.field_str("text", match l.content { .Text(t) => t.value.clone(), _ => "" })
         w.field_str("size", "${l.size[0]} ${l.size[1]}")
         w.field_str("parallaxDepth", triple(l.parallax.get(e.props)))
+        // Scripts may ask for the length before a frame has run.
+        let at = e.layer(l.id)
+        if at < e.drawn.len() && e.drawn[at].image != NONE { for m in e.images[e.drawn[at].image].movie { w.field_f64("videoDuration", m.duration) } }
         w.key("effects")
         w.begin_array()
         for x in l.effects { w.begin_object(); w.field_str("name", x.name); w.field_bool("visible", x.visible.truthy(e.props)); w.end_object() }
@@ -142,7 +152,7 @@ priv fn Engine.field(e: Engine, i: u64, field: str) -> Option<std.json.Value> {
     }
 }
 
-priv fn Engine.obey(mut e: Engine, events: script.Events) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+priv fn Engine.obey(mut e: Engine, events: script.Events) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } {
     let c = Changes {}
     for v in events.values { if v.0 < e.scene.scripts.len() { let (layer, field) = (e.scene.scripts[v.0].layer, e.scene.scripts[v.0].field.clone()); e.set(layer, field, v.1, mut c) } }
     for v in events.scene {
@@ -170,7 +180,7 @@ priv fn change(mut slot: Bound, v: std.json.Value, props: Props) -> bool {
     true
 }
 
-priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut c: Changes) {
+priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut c: Changes) needs { pf.mac.Objc, pf.mac.Av } {
     let i = e.layer(layer)
     if i == NONE { return }
     if effect_field(field) is .Some(f) {
@@ -186,6 +196,7 @@ priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut
         if moved { e.scene.layers[i].effects[f.effect].passes[f.pass].material.constants.insert(f.key.clone(), fixed(v)); c.rebuild = true }
         return
     }
+    if field.starts_with("video:") { if i < e.drawn.len() && e.drawn[i].image != NONE { for m in mut e.images[e.drawn[i].image].movie { direct(mut m, field[6..], v) } }; return }
     if field.starts_with("effect:") && field.ends_with(":visible") { e.show_effect(i, std.num.parse_u64(field[7..field.len() - 8]) ?? NONE, v, mut c); return }
     match field {
         "origin" => if change(mut e.scene.layers[i].origin, v, e.props) { c.place = true }
@@ -219,6 +230,19 @@ priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut
             if i < e.drawn.len() { for k in mut e.drawn[i].flock { k.sim.apply(resolve(instance, e.props)) } }
             e.scene.layers[i].content = .Particles(ParticleLayer { system, instance })
         }
+    }
+}
+
+/// What a script asks of a video.
+priv fn direct(mut m: pf.mac.Movie, order: str, v: std.json.Value) needs { pf.mac.Objc, pf.mac.Av } {
+    match order {
+        "play" => m.playing = true
+        "pause" => m.playing = false
+        "stop" => m.stop()
+        "time" => m.seek(json.first(v, 0.0).to_f64())
+        "rate" => m.rate = std.f64.clamp(json.first(v, 1.0).to_f64(), 0.0, 8.0)
+        "loop" => m.looping = json.truthy(v)
+        _ => {}
     }
 }
 

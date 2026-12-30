@@ -1,0 +1,192 @@
+/// A movie as a texture. The system decodes ahead in hardware; `show` takes the frame that is due and
+/// hands its memory to Metal as it is, so nothing is copied and no thread of ours waits.
+namespace pf.mac
+
+@derive(Copy) @repr(C) pub struct Time { value: i64, scale: i32, flags: u32, epoch: i64 }
+@derive(Copy) @repr(C) pub struct Span { start: Time, length: Time }
+
+pub shareable extern service Av {
+    fn seconds(move t: Time) -> f64 = "CMTimeGetSeconds"
+    fn time(seconds: f64, scale: i32) -> Time = "CMTimeMakeWithSeconds"
+    fn sample_picture(sample: Id) -> Option<Id> = "CMSampleBufferGetImageBuffer"
+    fn sample_time(sample: Id) -> Time = "CMSampleBufferGetPresentationTimeStamp"
+    fn cf_release(o: Id) = "CFRelease"
+    fn cache(allocator: Option<Id>, a: Option<Id>, device: Id, b: Option<Id>, mut out: u64) -> i32 = "CVMetalTextureCacheCreate"
+    fn wrap(allocator: Option<Id>, cache: Id, picture: Id, a: Option<Id>, format: u64, w: u64, h: u64, plane: u64, mut out: u64) -> i32 = "CVMetalTextureCacheCreateTextureFromImage"
+    fn texture(wrapped: Id) -> Option<Id> = "CVMetalTextureGetTexture"
+    fn temporary() -> Id = "NSTemporaryDirectory"
+    @objc("processInfo") fn process(class: Id) -> Id;
+    @objc("globallyUniqueString") fn unique(process: Id) -> Id;
+    @objc("URLAssetWithURL:options:") fn asset(class: Id, url: Id, options: Option<Id>) -> Option<Id>;
+    @objc("tracksWithMediaType:") fn tracks(asset: Id, kind: Id) -> Id;
+    @objc("duration") fn duration(asset: Id) -> Time;
+    @objc("naturalSize") fn size(track: Id) -> Size;
+    @objc("assetReaderWithAsset:error:") fn reader(class: Id, asset: Id, error: Option<Id>) -> Option<Id>;
+    @objc("setTimeRange:") fn range(reader: Id, move r: Span);
+    @objc("initWithTrack:outputSettings:") fn output(o: Id, track: Id, settings: Id) -> Id;
+    @objc("setAlwaysCopiesSampleData:") fn copies(output: Id, on: bool);
+    @objc("canAddOutput:") fn can_add(reader: Id, output: Id) -> bool;
+    @objc("addOutput:") fn add_output(reader: Id, output: Id);
+    @objc("startReading") fn start(reader: Id) -> bool;
+    @objc("cancelReading") fn cancel(reader: Id);
+    @objc("copyNextSampleBuffer") fn next(output: Id) -> Option<Id>;
+}
+
+/// One pass over the movie, from some time to its end.
+@derive(Copy)
+priv struct Run { reader: Id, output: Id }
+
+/// A decoded frame and the time it is due.
+@derive(Copy)
+priv struct Shot { at: f64, sample: Id }
+
+pub struct Movie {
+    duration: f64
+    w: u64
+    h: u64
+    playing: bool = true
+    looping: bool = true
+    rate: f64 = 1.0
+    time: f64 = 0.0
+    priv file: str
+    priv asset: Id
+    priv track: Id
+    priv cache: Id
+    priv run: Option<Run> = .None
+    /// The next pass, opened shortly before the movie starts over.
+    priv ahead: Option<Run> = .None
+    /// Decoded but not due yet.
+    priv coming: Option<Shot> = .None
+    /// Time of the frame on show; -1 before the first.
+    priv at: f64 = -1.0
+    /// Frames on show and just before, which the GPU may still read.
+    priv held: Vec<Id> = []
+    priv ended: bool = false
+}
+
+/// `data` is a whole movie file.
+pub fn Movie.open(device: Id, move data: Vec<u8>) -> Option<Movie> needs { std.sys.Fs, Objc, Av } {
+    let file = "${text(Av.temporary())}paperflow-${text(Av.unique(Av.process(class(c"NSProcessInfo"))))}.mp4"
+    if (try { std.sys.Fs.write(file, data)? }) is .Err(_) { return .None }
+    let m = probe(device, file)
+    if m is .None { let _ = try { std.sys.Fs.remove(file)? } }
+    m
+}
+
+priv fn probe(device: Id, file: str) -> Option<Movie> needs { Objc, Av } {
+    let path = string(file)
+    let kind = string("vide")
+    defer { Objc.release(path); Objc.release(kind) }
+    let asset = Av.asset(class(c"AVURLAsset"), Objc.file_url(class(c"NSURL"), path), .None)?
+    let tracks = Av.tracks(asset, kind)
+    if Objc.count(tracks) == 0 { return .None }
+    let track = Objc.item(tracks, 0)
+    let size = Av.size(track)
+    let duration = Av.seconds(Av.duration(asset))
+    if !(duration > 0.0) || !(size.w >= 1.0) || !(size.h >= 1.0) { return .None }
+    let raw: u64 = 0
+    let _ = Av.cache(.None, .None, device, .None, mut raw)
+    let cache = from_raw(raw)?
+    .Some(Movie { duration, w: size.w.to_u64(), h: size.h.to_u64(), file: file.clone(), asset: Objc.retain(asset), track: Objc.retain(track), cache })
+}
+
+/// Frees everything; the movie is of no use after.
+pub fn Movie.close(mut m: Movie) needs { std.sys.Fs, Objc, Av } {
+    m.rewind()
+    for s in m.held { Av.cf_release(s) }
+    Av.cf_release(m.cache)
+    Objc.release(m.track)
+    Objc.release(m.asset)
+    let _ = try { std.sys.Fs.remove(m.file)? }
+}
+
+/// Drops what is decoded; the next `show` reads from where the movie is then.
+priv fn Movie.rewind(mut m: Movie) needs { Objc, Av } {
+    for r in [m.run, m.ahead] { if r is .Some(x) { drop_run(x) } }
+    if m.coming is .Some(s) { Av.cf_release(s.sample) }
+    m.run = .None
+    m.ahead = .None
+    m.coming = .None
+    m.at = -1.0
+    m.ended = false
+}
+
+priv fn drop_run(r: Run) needs { Objc, Av } { Av.cancel(r.reader); Objc.release(r.output); Objc.release(r.reader) }
+
+priv fn Movie.begin(m: Movie, from: f64) -> Option<Run> needs { Objc, Av } {
+    let reader = Av.reader(class(c"AVAssetReader"), m.asset, .None)?
+    Av.range(reader, Span { start: Av.time(from, 600), length: Av.time(std.f64.max(m.duration - from, 0.1), 600) })
+    // BGRA in memory that Metal can read.
+    let settings = Objc.make(class(c"NSMutableDictionary"))
+    let (format, metal) = (string("PixelFormatType"), string("MetalCompatibility"))
+    Objc.put(settings, Objc.integer(class(c"NSNumber"), 0x42475241), format)
+    Objc.put(settings, Objc.boolean(class(c"NSNumber"), true), metal)
+    let output = Av.output(Objc.alloc(class(c"AVAssetReaderTrackOutput")), m.track, settings)
+    for o in [settings, format, metal] { Objc.release(o) }
+    Av.copies(output, false)
+    let fits = Av.can_add(reader, output)
+    if fits { Av.add_output(reader, output) }
+    if !fits || !Av.start(reader) { Objc.release(output); return .None }
+    .Some(Run { reader: Objc.retain(reader), output })
+}
+
+pub fn Movie.stop(mut m: Movie) needs { Objc, Av } { m.playing = false; m.time = 0.0; m.rewind() }
+
+pub fn Movie.seek(mut m: Movie, time: f64) needs { Objc, Av } {
+    let to = std.f64.clamp(time, 0.0, m.duration)
+    // Scripts may repeat a command every frame; that must not restart the decoder.
+    if std.f64.abs(to - m.time) < 0.05 { return }
+    m.time = to
+    m.rewind()
+}
+
+pub fn Movie.advance(mut m: Movie, dt: f64) needs { Objc, Av } {
+    if !m.playing { return }
+    m.time += dt * m.rate
+    if m.time < m.duration { return }
+    if !m.looping { m.time = m.duration; m.playing = false; return }
+    m.time -= std.f64.floor(m.time / m.duration) * m.duration
+    let next = m.ahead
+    m.ahead = .None
+    m.rewind()
+    m.run = next
+}
+
+/// Goes to a time of an endless loop, wherever the movie is; for recordings.
+pub fn Movie.go(mut m: Movie, time: f64) needs { Objc, Av } {
+    if !m.playing { return }
+    m.time = if m.looping { time - std.f64.floor(time / m.duration) * m.duration } else { std.f64.clamp(time, 0.0, m.duration) }
+    if m.time < m.at || m.time > m.at + 1.0 { m.rewind() }
+}
+
+/// The texture of the frame that is due, when it is not the one from the last call. It is good until
+/// three more have been given.
+pub fn Movie.show(mut m: Movie) -> Option<Id> needs { Objc, Av } {
+    if m.ended { return .None }
+    if m.run is .None { m.run = m.begin(m.time) }
+    let .Some(run) = m.run else { m.ended = true; return .None }
+    if m.looping && m.ahead is .None && m.duration - m.time < 0.5 && m.duration > 1.0 { m.ahead = m.begin(0.0) }
+    let due: Option<Id> = .None
+    loop {
+        if m.coming is .None {
+            let .Some(sample) = Av.next(run.output) else { m.ended = true; break }
+            m.coming = .Some(Shot { at: Av.seconds(Av.sample_time(sample)), sample })
+        }
+        let .Some(s) = m.coming else { break }
+        // The first frame shows at once, whatever its time.
+        if s.at > m.time + 0.002 && (m.at >= 0.0 || due is .Some(_)) { break }
+        m.coming = .None
+        if due is .Some(old) { Av.cf_release(old) }
+        due = .Some(s.sample)
+        m.at = std.f64.max(s.at, 0.0)
+    }
+    let sample = due?
+    defer Av.cf_release(sample)
+    let picture = Av.sample_picture(sample)?
+    let raw: u64 = 0
+    let _ = Av.wrap(.None, m.cache, picture, .None, 80, m.w, m.h, 0, mut raw)
+    let wrapped = from_raw(raw)?
+    m.held.push(wrapped)
+    if m.held.len() > 3 { Av.cf_release(m.held[0]); let _ = try { m.held.remove(0)? } }
+    Av.texture(wrapped)
+}

@@ -6,12 +6,15 @@ namespace pf.scene
 @derive(Copy, Eq)
 pub enum Fit { Fill, Fit, Stretch, Unscaled, Blurred }
 
+/// `recording` jumps between times, and videos go along; otherwise they run on from frame to frame.
 @derive(Copy)
-pub struct Input { time: f32, dt: f32, pointer: [f32; 2] = [0.5, 0.5], down: bool = false, parallax: [f32; 2] = [0.5, 0.5] }
+pub struct Input { time: f32, dt: f32, pointer: [f32; 2] = [0.5, 0.5], down: bool = false, parallax: [f32; 2] = [0.5, 0.5], recording: bool = false }
 
 priv const NONE: u64 = std.u64.MAX
 priv const WHITE: u64 = 0
 priv const BLACK: u64 = 1
+/// What a movie shows before its first frame.
+priv const CLEAR_IMAGE: u64 = 2
 // Render targets by name; the engine interns the rest.
 priv const PREVIOUS: u64 = 0
 priv const FRAME: u64 = 1
@@ -128,8 +131,8 @@ priv fn Hole.put(h: Hole, mut block: Vec<u32>, v: [f32]) {
 
 // What a rebuilt scene is made of.
 
-/// A texture and how it is read; several pictures make a sprite sheet.
-priv struct Image { key: str, pictures: Vec<pf.mac.Id>, res: [f32; 4], frames: Vec<tex.Frame>, seconds: f32, sampler: u64 }
+/// A texture and how it is read; several pictures make a sprite sheet. A movie lends its one picture.
+priv struct Image { key: str, pictures: Vec<pf.mac.Id>, res: [f32; 4], frames: Vec<tex.Frame>, seconds: f32, sampler: u64, movie: Vec<pf.mac.Movie> = [] }
 
 priv fn Image.frame(i: Image, time: f32) -> tex.Frame {
     if i.seconds <= 0.0 { return i.frames[0] }
@@ -232,11 +235,11 @@ pub struct Engine {
     priv host: Option<script.Host> = .None
 }
 
-pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } fails { Error } {
+pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } fails { Error } {
     let warnings: Vec<str> = []
     let scene = Scene.load(vfs, mut warnings)?
     let e = Engine { gpu: pf.gpu.Gpu.open()?, vfs, scene, props, warnings, by_name: Map.new(), sources: Map.new(), names: Map.new(), pool: pf.gpu.Pool.new() }
-    for c in [[255u8, 255, 255, 255], [0, 0, 0, 255]] { e.images.push(Image { key: "", pictures: [e.gpu.solid(c)?], res: [1.0, 1.0, 1.0, 1.0], frames: [], seconds: 0.0, sampler: 1 }) }
+    for c in [[255u8, 255, 255, 255], [0, 0, 0, 255], [0, 0, 0, 0]] { e.images.push(Image { key: "", pictures: [e.gpu.solid(c)?], res: [1.0, 1.0, 1.0, 1.0], frames: [], seconds: 0.0, sampler: 1 }) }
     let _ = e.target_name("previous")
     let _ = e.target_name(FRAME_NAME)
     e.rebuild()
@@ -244,13 +247,20 @@ pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.F
     e
 }
 
-pub fn Engine.close(move e: Engine) needs { pf.mac.Objc } {
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av } {
     e.stop_scripts()
     e.trim()
     for i in 0..e.drawn.len() { drop_layer(mut e.drawn[i]) }
-    for i in e.images { for p in i.pictures { pf.mac.Objc.release(p) } }
+    for i in 0..e.images.len() { drop_image(mut e.images[i]) }
     for p in e.programs { for x in p.pipelines { pf.mac.Objc.release(x.id) }; pf.mac.Objc.release(p.lib) }
     e.gpu.close()
+}
+
+priv fn drop_image(mut i: Image) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av } {
+    if i.movie.is_empty() { for p in i.pictures { pf.mac.Objc.release(p) } }
+    for m in mut i.movie { m.close() }
+    i.movie = []
+    i.pictures = []
 }
 
 priv fn drop_layer(mut d: Drawn) needs { pf.mac.Objc } { for r in d.rig { pf.mac.Objc.release(r.vertices); pf.mac.Objc.release(r.indices) }; d.rig = [] }
@@ -262,7 +272,7 @@ pub fn Engine.trim(mut e: Engine) needs { pf.mac.Objc } {
     e.pool.clear()
 }
 
-pub fn Engine.set_samples(mut e: Engine, n: u64) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+pub fn Engine.set_samples(mut e: Engine, n: u64) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     let n: u64 = if n < 2 { 1 } else if n < 4 { 2 } else { 4 }
     if n == e.samples { return }
     e.samples = n
@@ -294,7 +304,7 @@ priv fn Engine.visible(e: Engine, index: u64) -> bool {
 
 /// Prepares every draw again after a property, script or setting changed what is drawn. Textures,
 /// programs, running particle systems and meshes carry over.
-pub fn Engine.rebuild(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+pub fn Engine.rebuild(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     e.settle()
     e.sampled = e.find_sampled()
     let old = std.mem.take(mut e.drawn)
@@ -318,7 +328,7 @@ pub fn Engine.rebuild(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Ob
 }
 
 /// Loads or refreshes a layer's particle system or skeleton.
-priv fn Engine.animate(mut e: Engine, i: u64) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+priv fn Engine.animate(mut e: Engine, i: u64) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     let name = e.scene.layers[i].name.clone()
     match e.scene.layers[i].content {
         .Particles(p) => {
@@ -346,7 +356,7 @@ priv fn Engine.animate(mut e: Engine, i: u64) needs { std.sys.Fs, pf.gpu.Metal, 
     }
 }
 
-priv fn Engine.flock(mut e: Engine, i: u64, p: ParticleLayer) -> Flock needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+priv fn Engine.flock(mut e: Engine, i: u64, p: ParticleLayer) -> Flock needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
     let system = particles.System.read(e.vfs.json(p.system)?)
     let m = Material.load(e.vfs, system.material)?
     // A fixed seed keeps a picture of a given time reproducible.
@@ -357,7 +367,7 @@ priv fn Engine.flock(mut e: Engine, i: u64, p: ParticleLayer) -> Flock needs { s
     Flock { sim, image: if image == NONE { WHITE } else { image }, normal, blend: m.blend }
 }
 
-priv fn Engine.rig(mut e: Engine, i: u64, p: PuppetLayer) -> Rig needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+priv fn Engine.rig(mut e: Engine, i: u64, p: PuppetLayer) -> Rig needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
     let .Some(read) = e.vfs.with(p.model) { d => try { puppet.parse(d)? } } else { fail Error { msg: "missing file: ${p.model}" } }
     let model = read?
     let vertices = pf.gpu.Metal.new_words(e.gpu.device, model.vertices, model.vertices.len() * 4, 0)
@@ -442,7 +452,7 @@ priv fn visit(uses: Vec<Vec<Buffer>>, b: Buffer, path: Vec<u64>, mut out: Vec<Bu
     out.push(b)
 }
 
-priv fn Engine.build(mut e: Engine, i: u64) -> Drawn needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+priv fn Engine.build(mut e: Engine, i: u64) -> Drawn needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     let d = Drawn { id: e.scene.layers[i].id, shown: e.visible(i) }
     let sampled = e.sampled.any { b => b.scale.to_u64() == i }
     // A hidden layer loads nothing; the property change that shows it rebuilds.
@@ -478,15 +488,18 @@ priv fn Engine.build(mut e: Engine, i: u64) -> Drawn needs { std.sys.Fs, pf.gpu.
         match try { e.chain(x)? } { .Ok(c) => d.chains.push(move c), .Err(why) => e.warnings.push("layer $name: effect ${x.name} skipped: ${why.msg}") }
     }
     d.spot = e.place(i, d.image)
-    d.still = !d.chains.is_empty() && d.base != NONE && !e.items[d.base].reads_frame && (d.image == NONE || e.images[d.image].frames.len() <= 1) && (d.base_fx == NONE || e.quiet(d.base_fx))
+    d.still = !d.chains.is_empty() && d.base != NONE && !e.items[d.base].reads_frame && (d.image == NONE || (e.images[d.image].frames.len() <= 1 && e.images[d.image].movie.is_empty())) && (d.base_fx == NONE || e.quiet(d.base_fx))
     if d.spot is .Some(s) && s.compose { d.still = false }
     for c in d.chains { for s in c.steps { if !e.quiet(s.item) { d.still = false } } }
     d
 }
 
-priv fn Engine.quiet(e: Engine, item: u64) -> bool { !e.items[item].reads_frame && !e.items[item].moves }
+priv fn Engine.quiet(e: Engine, item: u64) -> bool {
+    let t = e.items[item]
+    !t.reads_frame && !t.moves && !(t.fragment.any { s => s.src is .Image(i) && !e.images[i].movie.is_empty() })
+}
 
-priv fn Engine.chain(mut e: Engine, x: Effect) -> Chain needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+priv fn Engine.chain(mut e: Engine, x: Effect) -> Chain needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
     let c = Chain { steps: [], buffers: [Buffer { name: e.target_name(f.name), scale: std.f32.max(f.scale, 1.0) } for f in x.fbos] }
     for p in x.passes {
         let target = if p.target.is_empty() { NONE } else { e.target_name(p.target) }
@@ -504,7 +517,7 @@ fn Engine.place(e: Engine, i: u64, image: u64) -> Option<Spot> {
 }
 
 /// Renders a text layer into its image and says where in the layer's box it goes.
-priv fn Engine.write(mut e: Engine, i: u64) -> Option<[f32; 4]> needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+priv fn Engine.write(mut e: Engine, i: u64) -> Option<[f32; 4]> needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     let l = e.scene.layers[i]
     let .Text(t) = l.content else { return .None }
     let scale: f32 = if e.text_scale > 0.0 { e.text_scale } else { 2.0 }
@@ -532,7 +545,7 @@ priv fn Engine.write(mut e: Engine, i: u64) -> Option<[f32; 4]> needs { std.sys.
 }
 
 /// Draws the texts again after a script changed one or the screen scale moved.
-fn Engine.rewrite(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+fn Engine.rewrite(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     for i in 0..e.drawn.len() {
         if !(e.scene.layers[i].content is .Text(_)) { continue }
         if e.drawn[i].base == NONE && e.drawn[i].shown { e.rebuild(); return }
@@ -557,10 +570,11 @@ priv fn Engine.keep(mut e: Engine, move i: Image) -> u64 {
 }
 
 /// Lets go of images that nothing draws any more.
-priv fn Engine.sweep(mut e: Engine) needs { pf.mac.Objc } {
+priv fn Engine.sweep(mut e: Engine) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av } {
     let used: Vec<bool> = Vec.filled(e.images.len(), false)
     used[WHITE] = true
     used[BLACK] = true
+    used[CLEAR_IMAGE] = true
     for t in e.items { for s in t.vertex { if s.src is .Image(i) { used[i] = true } }; for s in t.fragment { if s.src is .Image(i) { used[i] = true } } }
     for d in e.drawn {
         if d.image != NONE { used[d.image] = true }
@@ -570,23 +584,26 @@ priv fn Engine.sweep(mut e: Engine) needs { pf.mac.Objc } {
     for i in 0..used.len() {
         if used[i] { continue }
         let _ = e.by_name.remove(e.images[i].key.clone())
-        for p in e.images[i].pictures { pf.mac.Objc.release(p) }
-        e.images[i].pictures = []
+        drop_image(mut e.images[i])
     }
 }
 
 /// The image of that name, loaded on first use; `NONE` with a warning if it cannot be read.
-priv fn Engine.image(mut e: Engine, name: str, color: bool) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+priv fn Engine.image(mut e: Engine, name: str, color: bool) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     let key = if color || name.starts_with("@") { name.clone() } else { "$name#raw" }
     if e.by_name.lookup(key) is .Some(i) { return i }
     match try { e.read_image(name, key, color)? } { .Ok(i) => e.keep(i), .Err(x) => { e.warnings.push("texture $name: ${x.msg}"); NONE } }
 }
 
-priv fn Engine.read_image(e: Engine, name: str, key: str, color: bool) -> Image needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+priv fn Engine.read_image(e: Engine, name: str, key: str, color: bool) -> Image needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
     let path = "materials/$name.tex"
     let .Some(read) = e.vfs.with(path) { d => try { tex.decode(d)? } } else { fail Error { msg: "missing file: $path" } }
     let t = read?
-    if t.kind is .Video { fail Error { msg: "video textures are not drawn yet" } }
+    if t.kind is .Video {
+        let .Some(m) = pf.mac.Movie.open(e.gpu.device, std.mem.take(mut t.images[0][0].data)) else { fail Error { msg: "the video cannot be decoded" } }
+        let (w, h) = (m.w.to_f32(), m.h.to_f32())
+        return Image { key: key.clone(), pictures: [e.images[CLEAR_IMAGE].pictures[0]], res: [w, h, w, h], frames: [], seconds: 0.0, sampler: (if t.clamp { 0 } else { 1 }) + (if t.nearest { 2 } else { 0 }), movie: [move m] }
+    }
     if t.kind is .Encoded {
         for i in 0..t.images.len() {
             let .Some(b) = pf.mac.picture(t.images[i][0].data) else { fail Error { msg: "unreadable picture" } }
@@ -618,7 +635,7 @@ priv fn Engine.program(mut e: Engine, name: str, combos: Map<str, i64>) -> u64 n
 }
 
 /// Prepares one draw of a material; the result is its index in `items`.
-priv fn Engine.item(mut e: Engine, m: Material, blend: pf.gpu.Blend, samples: u64, binds: Vec<Bind>, effect: bool) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+priv fn Engine.item(mut e: Engine, m: Material, blend: pf.gpu.Blend, samples: u64, binds: Vec<Bind>, effect: bool) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
     let from: Vec<Src> = Vec.filled(32, .Unset)
     if effect { from[0] = .Target(PREVIOUS) }
     for i in 0..std.num.min(m.textures.len(), 32) {
@@ -696,7 +713,7 @@ priv fn Engine.constants(e: Engine, m: Material, s: shader.StageInfo, vertex: bo
 /// Whether anything can change from one frame to the next.
 pub fn Engine.is_animated(e: Engine) -> bool needs { pf.mac.Objc, script.Js } {
     if (e.host is .Some(h) && h.animated()) || e.look.shift is .Some(_) || e.look.shake is .Some(_) { return true }
-    if (e.items.any { t => t.moves }) { return true }
+    if (e.items.any { t => t.moves }) || (e.images.any { i => i.movie.any { m => m.playing } }) { return true }
     e.drawn.any { d => !d.flock.is_empty() || (d.rig.any { r => !r.playing.is_empty() }) || (d.image != NONE && e.images[d.image].frames.len() > 1) }
 }
 
@@ -767,8 +784,14 @@ priv fn Engine.content(e: Engine, tw: f32, th: f32) -> [f32; 4] {
 
 /// Moves the scene on to `now`: scripts, then what follows the pointer, the camera shake or a
 /// skeleton. Once per frame, however many screens show it; `size` is the first one's.
-pub fn Engine.step(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, script.Js } {
+pub fn Engine.step(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } {
     e.run_scripts(now, size)
+    for i in 0..e.images.len() {
+        for m in mut e.images[i].movie {
+            if now.recording { m.go(now.time.to_f64()) } else { m.advance(now.dt.to_f64()) }
+            if m.show() is .Some(t) { e.images[i].pictures[0] = t }
+        }
+    }
     e.drift = match e.look.shift {
         // shortcut: direction and scale follow the formula the format's authors use, not measured
         // against Wallpaper Engine; compare side by side and adjust if they differ.
@@ -797,7 +820,7 @@ priv fn sway(s: [f32; 3], time: f32, phase: f32, extent: f32) -> f32 {
 }
 
 /// Draws the frame that `step` prepared into `target`, a texture of that size.
-pub fn Engine.encode(mut e: Engine, cb: pf.mac.Id, target: pf.gpu.Target, now: Input) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+pub fn Engine.encode(mut e: Engine, cb: pf.mac.Id, target: pf.gpu.Target, now: Input) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
     let (tw, th) = (target.w.to_f32(), target.h.to_f32())
     if e.samples > 1 {
         if e.msaa is .Some(m) && (m.w != target.w || m.h != target.h) { pf.mac.Objc.release(m.t); e.msaa = .None }
