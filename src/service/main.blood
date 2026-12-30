@@ -144,6 +144,8 @@ priv fn reign(app: pf.mac.Id, l: Lines, waker: std.sys.Waker) needs { std.sys.Ho
         restore_pictures()
     }
     loop {
+        // Closed windows and old players go when this pool does.
+        let pool = pf.mac.Objc.pool_push()
         let now = clock()
         b.tick(now)
         s.video.tick(now)
@@ -167,7 +169,10 @@ priv fn reign(app: pf.mac.Id, l: Lines, waker: std.sys.Waker) needs { std.sys.Ho
             shown = looks
         }
         let due = sooner(sooner(b.due(), s.video.due()), sooner(s.unveil_at, s.screens_at))
+        pf.mac.Objc.pool_pop(pool)
         let signal = pf.mac.wait(app, match due { .Some(t) => .Some(std.f64.max(t - clock(), 0.0)), .None => .None })
+        let pool = pf.mac.Objc.pool_push()
+        defer pf.mac.Objc.pool_pop(pool)
         let now = clock()
         match signal {
             .None => {}
