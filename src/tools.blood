@@ -23,7 +23,9 @@ priv fn frames(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.
     let n = args.len()
     let (w, h) = (std.num.parse_u64(args[n - 2]) ?? 1920, std.num.parse_u64(args[n - 1]) ?? 1080)
     let seconds = (std.num.parse_f64(args[n - 3]) ?? 1.0).to_f32()
-    let e = pf.scene.Engine.load(pf.scene.Vfs.open(args[1], args[2])?, pf.scene.Props.new())?
+    let folder = args[1][0..args[1].rfind("/") ?? 0].clone()
+    let project = std.json.Value.parse(std.sys.Fs.read_text("$folder/project.json") ?? "null") ?? .Null
+    let e = pf.scene.Engine.load(pf.scene.Vfs.open(args[1], args[2])?, pf.scene.Props.of(pf.scene.properties(project)))?
     for w in e.warnings { std.sys.Stdio.eprintln(w) }
     let out = pf.gpu.Target { t: e.gpu.readable(w, h)?, w, h }
     let gpu: f64 = 0.0

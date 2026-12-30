@@ -6,6 +6,25 @@ pub struct Props { map: Map<str, std.json.Value> }
 
 pub fn Props.new() -> Props { Props { map: Map.new() } }
 
+/// A setting the author offers, from `project.json`. `kind` is `bool`, `slider`, `color`, `combo`, ..
+pub struct Property { name: str, kind: str, label: str, value: std.json.Value, order: i64 }
+
+/// The settings of a project, in the author's order.
+pub fn properties(project: std.json.Value) -> Vec<Property> {
+    let out: Vec<Property> = []
+    each_field(json.at(json.at(project, "general"), "properties")) { name, p =>
+        out.push(Property { name: name.clone(), kind: json.text(p, "type", ""), label: json.text(p, "text", name), value: json.at(p, "value"), order: json.int(p, "order", 0) })
+    }
+    out.sort_by_key({ p => p.order })
+    out
+}
+
+pub fn Props.of(list: Vec<Property>) -> Props {
+    let p = Props.new()
+    for x in list { p.map.insert(x.name.clone(), x.value.clone()) }
+    p
+}
+
 /// A value that a user property may override: `{"user": "name", "value": v}`, or with
 /// `{"user": {"name": .., "condition": "1"}}` a comparison with a combo property.
 pub struct Bound { value: std.json.Value, user: str = "", condition: Option<str> = .None }
