@@ -1,0 +1,95 @@
+/// Row-vector 4x4 matrices (`p' = p * M`): a child is `local * parent`, translation is in row 3.
+namespace pf.scene.mat
+
+@derive(Copy)
+pub struct M4 { m: [f32; 16] }
+
+pub const IDENTITY: M4 = M4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+
+pub fn mul(a: M4, b: M4) -> M4 {
+    let o = IDENTITY
+    for i in 0u64..4 {
+        for j in 0u64..4 {
+            o.m[i * 4 + j] = a.m[i * 4] * b.m[j] + a.m[i * 4 + 1] * b.m[4 + j] + a.m[i * 4 + 2] * b.m[8 + j] + a.m[i * 4 + 3] * b.m[12 + j]
+        }
+    }
+    o
+}
+
+/// `S * Rx * Ry * Rz * T`: the local transform a bone track describes.
+pub fn from_trs(t: [f32; 3], r: [f32; 3], s: [f32; 3]) -> M4 {
+    let (sx, cx) = std.f32.sin_cos(r[0])
+    let (sy, cy) = std.f32.sin_cos(r[1])
+    let (sz, cz) = std.f32.sin_cos(r[2])
+    let rx = M4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, cx, sx, 0.0, 0.0, -sx, cx, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    let ry = M4 { m: [cy, 0.0, -sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    let rz = M4 { m: [cz, sz, 0.0, 0.0, -sz, cz, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    let o = mul(mul(rx, ry), rz)
+    for i in 0u64..3 { for j in 0u64..3 { o.m[i * 4 + j] = o.m[i * 4 + j] * s[i] } }
+    for i in 0u64..3 { o.m[12 + i] = t[i] }
+    o
+}
+
+@derive(Copy)
+pub struct Trs { t: [f32; 3], r: [f32; 3], s: [f32; 3] }
+
+pub fn decompose(a: M4) -> Trs {
+    let s: [f32; 3] = [0.0, 0.0, 0.0]
+    let r: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..3 {
+        let x = a.m[i * 4]; let y = a.m[i * 4 + 1]; let z = a.m[i * 4 + 2]
+        s[i] = std.f32.max(std.f32.sqrt(x * x + y * y + z * z), 0.000001)
+        for j in 0u64..3 { r[i * 3 + j] = a.m[i * 4 + j] / s[i] }
+    }
+    let ry = std.f32.asin(std.f32.clamp(-r[2], -1.0, 1.0))
+    let c = std.f32.cos(ry)
+    let rx = if std.f32.abs(c) > 0.000001 { std.f32.atan2(r[5] / c, r[8] / c) } else { std.f32.atan2(r[7], r[4]) }
+    let rz = if std.f32.abs(c) > 0.000001 { std.f32.atan2(r[1] / c, r[0] / c) } else { 0.0 }
+    Trs { t: [a.m[12], a.m[13], a.m[14]], r: [rx, ry, rz], s }
+}
+
+/// General inverse; a singular matrix gives the identity.
+pub fn invert(src: M4) -> M4 {
+    let a = src
+    let inv = IDENTITY
+    for col in 0u64..4 {
+        let pivot = col
+        for row in (col + 1)..4 { if std.f32.abs(a.m[row * 4 + col]) > std.f32.abs(a.m[pivot * 4 + col]) { pivot = row } }
+        for k in 0u64..4 {
+            let x = a.m[col * 4 + k]; a.m[col * 4 + k] = a.m[pivot * 4 + k]; a.m[pivot * 4 + k] = x
+            let y = inv.m[col * 4 + k]; inv.m[col * 4 + k] = inv.m[pivot * 4 + k]; inv.m[pivot * 4 + k] = y
+        }
+        let d = a.m[col * 4 + col]
+        if std.f32.abs(d) < 0.000000000001 { return IDENTITY }
+        for k in 0u64..4 { a.m[col * 4 + k] = a.m[col * 4 + k] / d; inv.m[col * 4 + k] = inv.m[col * 4 + k] / d }
+        for row in 0u64..4 {
+            let f = a.m[row * 4 + col]
+            if row == col || f == 0.0 { continue }
+            for k in 0u64..4 {
+                a.m[row * 4 + k] = a.m[row * 4 + k] - f * a.m[col * 4 + k]
+                inv.m[row * 4 + k] = inv.m[row * 4 + k] - f * inv.m[col * 4 + k]
+            }
+        }
+    }
+    inv
+}
+
+pub fn point(a: M4, p: [f32; 3]) -> [f32; 3] {
+    [
+        p[0] * a.m[0] + p[1] * a.m[4] + p[2] * a.m[8] + a.m[12]
+        p[0] * a.m[1] + p[1] * a.m[5] + p[2] * a.m[9] + a.m[13]
+        p[0] * a.m[2] + p[1] * a.m[6] + p[2] * a.m[10] + a.m[14]
+    ]
+}
+
+priv fn close(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001 }
+
+test "trs moves, turns and scales; decompose and invert undo it" {
+    let p = point(from_trs([10.0, 20.0, 0.0], [0.0, 0.0, 1.5707964], [2.0, 3.0, 1.0]), [1.0, 0.0, 0.0])
+    assert close(p[0], 10.0) && close(p[1], 22.0)
+    let d = decompose(from_trs([3.0, -4.0, 0.5], [0.1, -0.2, 0.7], [2.0, 0.5, 1.5]))
+    assert close(d.t[0], 3.0) && close(d.r[0], 0.1) && close(d.r[1], -0.2) && close(d.r[2], 0.7) && close(d.s[1], 0.5)
+    let m = from_trs([5.0, 6.0, 0.0], [0.3, 0.0, 1.1], [2.0, 2.0, 1.0])
+    let q = point(mul(m, invert(m)), [7.0, -9.0, 0.0])
+    assert close(q[0], 7.0) && close(q[1], -9.0)
+}

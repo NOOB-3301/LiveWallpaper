@@ -1,0 +1,162 @@
+/// `.tex` decoding. Block-compressed data stays as stored, so a 4K DXT5 layer is 16 MB on the GPU
+/// rather than 64 MB.
+namespace pf.scene.tex
+
+const MAX_DIM: i32 = 16_384
+const MAX_MIP_BYTES: u64 = 536_870_912
+
+@derive(Copy, Eq)
+pub enum Format { Rgba8, Rg8, R8, Bc1, Bc2, Bc3 }
+
+pub fn Format.is_block(f: Format) -> bool { f is .Bc1 | .Bc2 | .Bc3 }
+
+pub fn Format.bytes(f: Format, w: u64, h: u64) -> u64 {
+    let blocks = std.num.max((w + 3) / 4, 1) * std.num.max((h + 3) / 4, 1)
+    match f { .Rgba8 => w * h * 4, .Rg8 => w * h * 2, .R8 => w * h, .Bc1 => blocks * 8, .Bc2 | .Bc3 => blocks * 16 }
+}
+
+pub fn Format.row_bytes(f: Format, w: u64) -> u64 { f.bytes(w, if f.is_block() { 4 } else { 1 }) }
+
+pub struct Mip { w: u64, h: u64, data: Vec<u8> }
+
+/// One sprite-sheet frame in texture pixels; `wx, wy` and `hx, hy` are its edges, so a frame may
+/// lie rotated in the sheet.
+@derive(Copy)
+pub struct Frame { image: u64, seconds: f32, x: f32, y: f32, wx: f32, wy: f32, hx: f32, hy: f32 }
+
+pub enum Kind {
+    Pixels
+    /// Each image's one mip is a PNG or JPEG file; the system decodes it.
+    Encoded
+    /// The one mip is a movie file.
+    Video
+}
+
+pub struct Tex {
+    width: u64, height: u64
+    image_width: u64, image_height: u64
+    format: Format = .Rgba8
+    clamp: bool = false
+    nearest: bool = false
+    kind: Kind = .Pixels
+    /// Mip chains, one per image; a sprite sheet may have several.
+    images: Vec<Vec<Mip>> = []
+    frames: Vec<Frame> = []
+}
+
+pub fn decode(d: [u8]) -> Tex fails { pf.scene.Error } {
+    let r = pf.scene.Reader {}
+    let v = r.cstring(d)?
+    if !v.starts_with("TEXV") || !r.cstring(d)?.starts_with("TEXI") { fail bad("not a .tex file") }
+    let raw = r.i32(d)?
+    let flags = r.u32(d)?
+    let dims: [u64; 4] = [0, 0, 0, 0]
+    for i in 0u64..4 { dims[i] = size(r.i32(d)?)? }
+    let _ = r.u32(d)?
+    let version = match r.cstring(d)? { "TEXB0001" => 1u64, "TEXB0002" => 2, "TEXB0003" => 3, "TEXB0004" => 4, other => { fail bad("unknown texture container $other") } }
+    let count = r.u32(d)?
+    if count < 1 || count > 64 { fail bad("texture image count is out of range") }
+    let image_format = if version >= 3 { r.i32(d)? } else { -1 }
+    let mp4 = if version >= 4 { r.i32(d)? } else { 0 }
+    let video = flags & 32 != 0 || image_format == 35 || (mp4 == 1 && image_format == -1)
+    let images: Vec<Vec<Mip>> = []
+    for _i in 0..count {
+        let mips = r.u32(d)?
+        if mips < 1 || mips > 16 { fail bad("texture mip count is out of range") }
+        let chain: Vec<Mip> = []
+        for _m in 0..mips {
+            let w = size(r.i32(d)?)?
+            let h = size(r.i32(d)?)?
+            let packed = version >= 2 && r.u32(d)? == 1
+            let full = if version >= 2 { r.u32(d)?.to_u64() } else { 0 }
+            let n = r.u32(d)?.to_u64()
+            let b = r.bytes(d, n)?
+            chain.push(Mip { w, h, data: if packed { unpack(b, full)? } else { b.to_vec() } })
+        }
+        images.push(chain)
+    }
+    let out = Tex { width: dims[0], height: dims[1], image_width: std.num.min(dims[2], dims[0]), image_height: std.num.min(dims[3], dims[1]), clamp: flags & 2 != 0, nearest: flags & 1 != 0 }
+    if video || image_format >= 0 {
+        out.kind = if video { .Video } else { .Encoded }
+        for chain in mut images { chain.truncate(1) }
+    } else {
+        out.format = match raw { 4 => .Bc3, 6 => .Bc2, 7 => .Bc1, 8 => .Rg8, 9 => .R8, _ => .Rgba8 }
+        for chain in images { for m in chain { if m.data.len() < out.format.bytes(m.w, m.h) { fail bad("mip data is smaller than its size") } } }
+    }
+    if flags & 4 != 0 && !video { out.frames = read_frames(mut r, d) ?? [] }
+    // The header may name a padded size while only the image itself is stored; uvs are fractions
+    // of what the GPU holds, so the mip decides.
+    if out.kind is .Pixels { out.resize(images[0][0].w, images[0][0].h) }
+    out.images = images
+    out
+}
+
+/// Sets the stored size once it is known.
+pub fn Tex.resize(mut t: Tex, w: u64, h: u64) {
+    t.width = w
+    t.height = h
+    t.image_width = std.num.min(t.image_width, w)
+    t.image_height = std.num.min(t.image_height, h)
+}
+
+priv fn bad(msg: str) -> pf.scene.Error { pf.scene.Error { msg: msg.clone() } }
+
+priv fn size(x: i32) -> u64 fails { pf.scene.Error } {
+    if x < 0 || x > MAX_DIM { fail bad("texture size is out of range") }
+    x.to_u64()
+}
+
+priv fn unpack(src: [u8], full: u64) -> Vec<u8> fails { pf.scene.Error } {
+    if full > MAX_MIP_BYTES { fail bad("LZ4 block is too large") }
+    let out = lz4.decompress_block(src, full) catch { _ => { fail bad("corrupt LZ4 block") } }
+    if out.len() != full { fail bad("corrupt LZ4 block") }
+    out
+}
+
+priv fn read_frames(mut r: pf.scene.Reader, d: [u8]) -> Vec<Frame> fails { pf.scene.Error } {
+    let magic = r.cstring(d)?
+    let count = r.u32(d)?
+    if !magic.starts_with("TEXS") || count > 4096 { return [] }
+    if magic == "TEXS0003" { let _ = r.u32(d)?; let _ = r.u32(d)? }
+    let old = magic == "TEXS0001"
+    let out: Vec<Frame> = []
+    for _i in 0..count {
+        let image = r.u32(d)?.to_u64()
+        let seconds = r.f32(d)?
+        let f: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0u64..6 { f[k] = if old { r.i32(d)?.to_f32() } else { r.f32(d)? } }
+        out.push(Frame { image, seconds, x: f[0], y: f[1], wx: f[2], wy: f[3], hx: f[4], hy: f[5] })
+    }
+    out
+}
+
+priv fn sample(container: str, flags: i32, dims: [i32; 4], tail: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("TEXV0005\0TEXI0001\0")
+    for v in [0i32, flags, dims[0], dims[1], dims[2], dims[3], 0] { b.push_u32_le(v.to_u32()) }
+    b.push_str(container)
+    b.push_byte(0)
+    for v in tail { b.push_u32_le(v) }
+    b
+}
+
+test "the size is the stored mip's, not the padded header's" {
+    let b = sample("TEXB0001", 0, [8, 8, 4, 2], [1, 1, 4, 2, 32])
+    b.push_bytes(Vec.filled(32u64, 0u8))
+    let t = decode(b.view_of())?
+    assert t.width == 4 && t.height == 2 && t.image_width == 4 && t.image_height == 2
+    assert (try { decode(b.view_of()[0..b.len() - 1])? }) is .Err(_)
+}
+
+test "a video texture yields the movie file" {
+    let b = sample("TEXB0004", 32, [3840, 2160, 3840, 2160], [1, 0xFFFF_FFFF, 0, 1, 3840, 2160, 0, 0, 8])
+    b.push_str("12345678")
+    let t = decode(b.view_of())?
+    assert t.kind is .Video && t.images[0][0].data == b"12345678" && t.width == 3840
+}
+
+test "LZ4 matches may overlap their own output, and bad offsets are refused" {
+    // "ab", then a match of offset 2 and length 6; the block ends in a last empty literal run.
+    assert unpack([0x22, 'a', 'b', 2, 0, 0x00], 8)? == b"abababab"
+    assert (try { unpack([0x10, 'a', 9, 0], 8)? }) is .Err(_)
+}

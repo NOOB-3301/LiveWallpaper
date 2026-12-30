@@ -1,0 +1,101 @@
+/// Metal, as much of it as the renderer uses.
+namespace pf.gpu
+
+
+@derive(Copy) @repr(C) pub struct Region { x: u64 = 0, y: u64 = 0, z: u64 = 0, w: u64, h: u64, d: u64 = 1 }
+@derive(Copy) @repr(C) pub struct Scissor { x: u64, y: u64, w: u64, h: u64 }
+@derive(Copy) @repr(C) pub struct Color { r: f64, g: f64, b: f64, a: f64 }
+@derive(Copy) @repr(C) pub struct Swizzle { r: u8, g: u8, b: u8, a: u8 }
+
+pub shareable extern service Metal {
+    fn default_device() -> Option<pf.mac.Id> = "MTLCreateSystemDefaultDevice"
+    @objc("newCommandQueue") fn new_queue(d: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("newSamplerStateWithDescriptor:") fn new_sampler(d: pf.mac.Id, desc: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("newTextureWithDescriptor:") fn new_texture(d: pf.mac.Id, desc: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("newBufferWithBytes:length:options:") fn new_buffer(d: pf.mac.Id, bytes: [u8], options: u64) -> Option<pf.mac.Id>;
+    @objc("newLibraryWithSource:options:error:") fn new_library(d: pf.mac.Id, src: pf.mac.Id, options: Option<pf.mac.Id>, mut err: u64) -> Option<pf.mac.Id>;
+    @objc("newFunctionWithName:") fn function(lib: pf.mac.Id, name: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn new_pipeline(d: pf.mac.Id, desc: pf.mac.Id, mut err: u64) -> Option<pf.mac.Id>;
+    @objc("setMathMode:") fn set_math(o: pf.mac.Id, v: i64);
+
+    // Textures.
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn texture_2d(class: pf.mac.Id, format: u64, w: u64, h: u64, mips: bool) -> pf.mac.Id;
+    @objc("setMipmapLevelCount:") fn set_mips(o: pf.mac.Id, v: u64);
+    @objc("setUsage:") fn set_usage(o: pf.mac.Id, v: u64);
+    @objc("setSwizzle:") fn set_swizzle(o: pf.mac.Id, move v: Swizzle);
+    @objc("setStorageMode:") fn set_storage(o: pf.mac.Id, v: u64);
+    @objc("setTextureType:") fn set_type(o: pf.mac.Id, v: u64);
+    @objc("setSampleCount:") fn set_samples(o: pf.mac.Id, v: u64);
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn write(t: pf.mac.Id, move r: Region, level: u64, @ptr bytes: [u8], row: u64);
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn write_raw(t: pf.mac.Id, move r: Region, level: u64, bytes: u64, row: u64);
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") fn read(t: pf.mac.Id, @ptr mut out: [u8], row: u64, move r: Region, level: u64);
+    @objc("width") fn width(t: pf.mac.Id) -> u64;
+    @objc("height") fn height(t: pf.mac.Id) -> u64;
+    @objc("allocatedSize") fn allocated(t: pf.mac.Id) -> u64;
+
+    // Samplers.
+    @objc("setMinFilter:") fn set_min(o: pf.mac.Id, v: u64);
+    @objc("setMagFilter:") fn set_mag(o: pf.mac.Id, v: u64);
+    @objc("setMipFilter:") fn set_mip(o: pf.mac.Id, v: u64);
+    @objc("setSAddressMode:") fn set_wrap_s(o: pf.mac.Id, v: u64);
+    @objc("setTAddressMode:") fn set_wrap_t(o: pf.mac.Id, v: u64);
+
+    // Pipelines.
+    @objc("setVertexFunction:") fn set_vertex(o: pf.mac.Id, f: pf.mac.Id);
+    @objc("setFragmentFunction:") fn set_fragment(o: pf.mac.Id, f: pf.mac.Id);
+    @objc("setVertexDescriptor:") fn set_layout(o: pf.mac.Id, d: pf.mac.Id);
+    @objc("setRasterSampleCount:") fn set_raster_samples(o: pf.mac.Id, v: u64);
+    @objc("colorAttachments") fn colors(o: pf.mac.Id) -> pf.mac.Id;
+    @objc("attributes") fn attributes(o: pf.mac.Id) -> pf.mac.Id;
+    @objc("layouts") fn layouts(o: pf.mac.Id) -> pf.mac.Id;
+    @objc("objectAtIndexedSubscript:") fn at(o: pf.mac.Id, i: u64) -> pf.mac.Id;
+    @objc("setFormat:") fn set_format(o: pf.mac.Id, v: u64);
+    @objc("setOffset:") fn set_offset(o: pf.mac.Id, v: u64);
+    @objc("setBufferIndex:") fn set_buffer_index(o: pf.mac.Id, v: u64);
+    @objc("setStride:") fn set_stride(o: pf.mac.Id, v: u64);
+    @objc("setPixelFormat:") fn set_pixel_format(o: pf.mac.Id, v: u64);
+    @objc("setBlendingEnabled:") fn set_blending(o: pf.mac.Id, v: bool);
+    @objc("setSourceRGBBlendFactor:") fn set_src_rgb(o: pf.mac.Id, v: u64);
+    @objc("setDestinationRGBBlendFactor:") fn set_dst_rgb(o: pf.mac.Id, v: u64);
+    @objc("setSourceAlphaBlendFactor:") fn set_src_alpha(o: pf.mac.Id, v: u64);
+    @objc("setDestinationAlphaBlendFactor:") fn set_dst_alpha(o: pf.mac.Id, v: u64);
+
+    // Passes.
+    @objc("commandBuffer") fn command_buffer(q: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("commit") fn commit(cb: pf.mac.Id);
+    @objc("waitUntilCompleted") fn wait(cb: pf.mac.Id);
+    @objc("status") fn status(cb: pf.mac.Id) -> u64;
+    @objc("GPUStartTime") fn gpu_start(cb: pf.mac.Id) -> f64;
+    @objc("GPUEndTime") fn gpu_end(cb: pf.mac.Id) -> f64;
+    @objc("presentDrawable:") fn present(cb: pf.mac.Id, drawable: pf.mac.Id);
+    @objc("renderPassDescriptor") fn pass(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("setTexture:") fn set_target(o: pf.mac.Id, t: pf.mac.Id);
+    @objc("setResolveTexture:") fn set_resolve(o: pf.mac.Id, t: pf.mac.Id);
+    @objc("setLoadAction:") fn set_load(o: pf.mac.Id, v: u64);
+    @objc("setStoreAction:") fn set_store(o: pf.mac.Id, v: u64);
+    @objc("setClearColor:") fn set_clear(o: pf.mac.Id, move v: Color);
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(cb: pf.mac.Id, desc: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("blitCommandEncoder") fn blit(cb: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("copyFromTexture:toTexture:") fn copy(e: pf.mac.Id, from_: pf.mac.Id, to: pf.mac.Id);
+    @objc("endEncoding") fn end(e: pf.mac.Id);
+    @objc("setRenderPipelineState:") fn set_pipeline(e: pf.mac.Id, p: pf.mac.Id);
+    @objc("setVertexBytes:length:atIndex:") fn vertex_bytes(e: pf.mac.Id, b: [u8], slot: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn fragment_bytes(e: pf.mac.Id, b: [u8], slot: u64);
+    @objc("setVertexBuffer:offset:atIndex:") fn vertex_buffer(e: pf.mac.Id, b: pf.mac.Id, offset: u64, slot: u64);
+    @objc("setFragmentBuffer:offset:atIndex:") fn fragment_buffer(e: pf.mac.Id, b: pf.mac.Id, offset: u64, slot: u64);
+    @objc("setVertexTexture:atIndex:") fn vertex_texture(e: pf.mac.Id, t: pf.mac.Id, slot: u64);
+    @objc("setFragmentTexture:atIndex:") fn fragment_texture(e: pf.mac.Id, t: pf.mac.Id, slot: u64);
+    @objc("setVertexSamplerState:atIndex:") fn vertex_sampler(e: pf.mac.Id, s: pf.mac.Id, slot: u64);
+    @objc("setFragmentSamplerState:atIndex:") fn fragment_sampler(e: pf.mac.Id, s: pf.mac.Id, slot: u64);
+    @objc("setScissorRect:") fn scissor(e: pf.mac.Id, move r: Scissor);
+    @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(e: pf.mac.Id, kind: u64, from_: u64, n: u64);
+    @objc("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:") fn draw_indexed(e: pf.mac.Id, kind: u64, n: u64, ty: u64, b: pf.mac.Id, offset: u64);
+}
+
+// Values of the Metal enums, by the names the headers give them.
+pub const R8: u64 = 10
+pub const RG8: u64 = 30
+pub const RGBA8: u64 = 70
+pub const BGRA8: u64 = 80
+pub const TRIANGLES: u64 = 3
+pub const STRIP: u64 = 4

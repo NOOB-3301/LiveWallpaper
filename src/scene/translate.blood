@@ -1,0 +1,1028 @@
+/// Wallpaper Engine shaders (GLSL 1.20 with HLSL habits) to Metal, in one typed pass.
+///
+/// The parser knows the type of every expression, so HLSL's silent conversions (int to float, bool
+/// to number, a long vector cut to a short one, a number spread over a vector) are written out where
+/// they happen. Each stage becomes a Metal struct whose members are the shader's globals.
+namespace pf.scene.shader
+
+@derive(Copy, Eq)
+pub enum Kind { Void, Bool, Int, Uint, Float, Mat, Sampler, Shadow, Named }
+
+/// `n` is the vector size or a matrix's rows, `c` its columns, `arr` the array length (0 for none).
+@derive(Copy, Eq)
+pub struct Ty { k: Kind, n: u64 = 1, c: u64 = 1, arr: u64 = 0, id: u64 = 0 }
+
+const VOID: Ty = Ty { k: .Void }
+const BOOL: Ty = Ty { k: .Bool }
+const INT: Ty = Ty { k: .Int }
+const FLOAT: Ty = Ty { k: .Float }
+
+priv fn vec(n: u64) -> Ty { Ty { k: .Float, n } }
+priv fn Ty.one(t: Ty) -> Ty { Ty { arr: 0, ..t } }
+priv fn Ty.is_num(t: Ty) -> bool { t.arr == 0 && (t.k is .Bool | .Int | .Uint | .Float) }
+
+/// Bytes and alignment of one element in a Metal `constant` struct.
+pub fn Ty.size(t: Ty) -> u64 { if t.k is .Mat { t.c * column(t.n) } else { column(t.n) } }
+priv fn column(n: u64) -> u64 { match n { 1 => 4, 2 => 8, _ => 16 } }
+
+@derive(Copy, Eq)
+pub enum Stage { Vertex, Fragment }
+
+/// Where a uniform lives in its stage's buffer. `stride` is the distance between array elements and
+/// `column` between matrix columns.
+pub struct Uniform { name: str, ty: Ty, offset: u64, stride: u64, column: u64 }
+
+pub fn Uniform.count(u: Uniform) -> u64 { std.num.max(u.ty.arr, 1) }
+
+/// A texture the stage reads: `g_TextureN` has index N, others count up from 32.
+@derive(Copy, Eq)
+pub struct TexSlot { index: u64, slot: u64 }
+
+pub struct StageInfo { uniforms: Vec<Uniform> = [], size: u64 = 0, textures: Vec<TexSlot> = [] }
+
+@derive(Copy, Eq)
+priv enum Where { Local, Constant, Global, Uniform, Varying, Attribute, Builtin }
+
+priv struct Sym { name: str, ty: Ty, emit: str, at: Where }
+priv struct Fun { name: str, ret: Ty, params: Vec<Ty>, outs: Vec<bool>, emit: str }
+priv struct Named { name: str, fields: Vec<Sym> }
+pub struct Varying { name: str, ty: Ty }
+
+/// An expression: its Metal text and type. `pure` is false once it depends on anything but literals.
+priv struct Ex { s: str, ty: Ty, pure: bool = true }
+
+priv struct P {
+    t: Vec<Tok>
+    i: u64 = 0
+    stage: Stage
+    syms: Vec<Sym> = []
+    funs: Vec<Fun> = []
+    named: Vec<Named> = []
+    ret: Ty = VOID
+    /// Program-scope text, struct members, and the functions.
+    consts: str = ""
+    members: str = ""
+    code: str = ""
+    uniforms: Vec<Sym> = []
+    used: Set<str>
+    samplers: Vec<Sym> = []
+    varyings: Vec<Varying> = []
+    attributes: Vec<Varying> = []
+    ints: Map<str, i64>
+    next: u64 = 0
+}
+
+priv fn P.peek(p: P) -> str { if p.i < p.t.len() { p.t[p.i].s.clone() } else { "" } }
+priv fn P.ahead(p: P, n: u64) -> str { if p.i + n < p.t.len() { p.t[p.i + n].s.clone() } else { "" } }
+priv fn P.at(p: P, s: str) -> bool { p.i < p.t.len() && p.t[p.i].s == s }
+priv fn P.eat(mut p: P, s: str) -> bool { let hit = p.at(s); if hit { p.i += 1 }; hit }
+priv fn P.bad(p: P, why: str) -> pf.scene.Error {
+    let near = ""
+    for k in (std.num.max(p.i, 6) - 6)..std.num.min(p.i + 6, p.t.len()) { if k == p.i { near.push(" >>") }; near.push(" "); near.push(p.t[k].s) }
+    pf.scene.Error { msg: "shader: $why near$near" }
+}
+priv fn P.want(mut p: P, s: str) fails { pf.scene.Error } { if !p.eat(s) { fail p.bad("expected $s") } }
+priv fn P.word(mut p: P) -> str fails { pf.scene.Error } {
+    if p.i >= p.t.len() || p.t[p.i].k != .Word { fail p.bad("expected a name") }
+    p.i += 1
+    p.t[p.i - 1].s.clone()
+}
+
+// Types.
+
+priv fn type_named(p: P, s: str) -> Option<Ty> {
+    let t = match s {
+        "void" => VOID, "bool" => BOOL, "int" => INT, "uint" | "dword" => Ty { k: .Uint }, "float" | "half" | "double" => FLOAT
+        "sampler2D" | "sampler2DBackBuffer" => Ty { k: .Sampler }
+        "sampler2DComparison" | "sampler2DShadow" => Ty { k: .Shadow }
+        "mat2" | "float2x2" => mat(2, 2), "mat3" | "float3x3" | "mat3x3" => mat(3, 3), "mat4" | "float4x4" | "mat4x4" => mat(4, 4)
+        "mat4x3" | "float4x3" => mat(4, 3), "mat3x4" | "float3x4" => mat(3, 4), "mat2x3" => mat(2, 3), "mat3x2" => mat(3, 2), "mat2x4" => mat(2, 4), "mat4x2" => mat(4, 2)
+        _ => {
+            if s.len() < 4 { return .None }
+            let n = s.byte(s.len() - 1)
+            if n >= '2' && n <= '4' {
+                let k: Option<Kind> = match s[0..s.len() - 1] {
+                    "vec" | "float" | "half" => .Some(.Float), "ivec" | "int" => .Some(.Int), "uvec" | "uint" => .Some(.Uint), "bvec" | "bool" => .Some(.Bool), _ => .None
+                }
+                if k is .Some(k) { return .Some(Ty { k, n: (n - '0').to_u64() }) }
+            }
+            match (p.named.find_index { x => x.name == s }) { .Some(id) => { return .Some(Ty { k: .Named, id }) }, .None => { return .None } }
+        }
+    }
+    .Some(t)
+}
+
+priv fn mat(c: u64, n: u64) -> Ty { Ty { k: .Mat, c, n } }
+
+/// The Metal name of the element type.
+priv fn P.name(p: P, t: Ty) -> str {
+    let base = match t.k {
+        .Void => "void", .Bool => "bool", .Int => "int", .Uint => "uint", .Float => "float"
+        .Mat => { return "float${t.c}x${t.n}" }
+        .Sampler => { return "texture2d<float>" }
+        .Shadow => { return "depth2d<float>" }
+        .Named => { return "x_${p.named[t.id].name}" }
+    }
+    if t.n > 1 { "$base${t.n}" } else { base }
+}
+
+priv fn P.declared(p: P, t: Ty, name: str) -> str { if t.arr > 0 { "${p.name(t)} $name[${t.arr}]" } else { "${p.name(t)} $name" } }
+
+// Conversions.
+
+const XYZW: [str; 5] = ["", ".x", ".xy", ".xyz", ".xyzw"]
+
+/// `e` as a `t`, the way HLSL converts on assignment, in a call or at a return.
+priv fn P.to(p: P, e: Ex, t: Ty) -> str {
+    if e.ty == t || t.k is .Void { return e.s.clone() }
+    if t.k is .Mat && e.ty.k is .Mat && t.arr == 0 { return "lw_mat${t.n}(${e.s})" }
+    if !t.is_num() || !e.ty.is_num() { return e.s.clone() }
+    let s = e.s.clone()
+    let from = e.ty.n
+    if from > t.n { s = "${e.s}${XYZW[t.n]}"; from = t.n }
+    if from == t.n { return if e.ty.k == t.k { s } else { "${p.name(t)}($s)" } }
+    if from == 1 { return "${p.name(t)}(${if e.ty.k == t.k { s } else { "${p.name(Ty { k: t.k })}($s)" }})" }
+    // A short vector in a long one: the engine's compiler fills with 0, and alpha with 1.
+    let fill = ""
+    for k in from..t.n { fill.push(if k == 3 { ", 1" } else { ", 0" }) }
+    "${p.name(t)}(${if e.ty.k == t.k { s } else { "${p.name(Ty { k: t.k, n: from })}($s)" }}$fill)"
+}
+
+priv fn kind_rank(k: Kind) -> u64 { match k { .Bool => 0, .Int => 1, .Uint => 2, _ => 3 } }
+
+/// The kind two operands meet in; a bool counts as a number.
+priv fn meet(a: Kind, b: Kind) -> Kind {
+    let k = if kind_rank(a) >= kind_rank(b) { a } else { b }
+    if k is .Bool { .Int } else { k }
+}
+
+/// The size two operands meet in: a number fits any vector, else the shorter one wins.
+priv fn meet_size(a: u64, b: u64) -> u64 { if a == 1 { b } else if b == 1 { a } else { std.num.min(a, b) } }
+
+/// `e` in kind `k`, cut to at most `n`; a single number stays single.
+priv fn P.fit(p: P, e: Ex, k: Kind, n: u64) -> str { p.to(e, Ty { k, n: if e.ty.n == 1 { 1 } else { n } }) }
+
+priv fn P.binary(p: P, op: str, a: Ex, b: Ex) -> Ex fails { pf.scene.Error } {
+    let pure = a.pure && b.pure
+    if op == "&&" || op == "||" || op == "^^" { return Ex { s: "(${p.to(a, BOOL)} ${if op == "^^" { "!=" } else { op }} ${p.to(b, BOOL)})", ty: BOOL, pure } }
+    if a.ty.k is .Mat || b.ty.k is .Mat {
+        if a.ty.k is .Mat && b.ty.k is .Mat {
+            if op != "*" { return Ex { s: "(${a.s} $op ${b.s})", ty: a.ty, pure: false } }
+            return Ex { s: "(${a.s} * ${b.s})", ty: mat(b.ty.c, a.ty.n), pure: false }
+        }
+        if op == "*" && a.ty.k is .Mat && b.ty.n > 1 { return Ex { s: "(${a.s} * ${p.to(b, vec(a.ty.c))})", ty: vec(a.ty.n), pure: false } }
+        if op == "*" && b.ty.k is .Mat && a.ty.n > 1 { return Ex { s: "(${p.to(a, vec(b.ty.n))} * ${b.s})", ty: vec(b.ty.c), pure: false } }
+        if op == "*" && a.ty.k is .Mat { return Ex { s: "(${a.s} * ${p.to(b, FLOAT)})", ty: a.ty, pure: false } }
+        if op == "*" { return Ex { s: "(${p.to(a, FLOAT)} * ${b.s})", ty: b.ty, pure: false } }
+        if op == "/" && a.ty.k is .Mat { return Ex { s: "(${a.s} * (1.0 / ${p.to(b, FLOAT)}))", ty: a.ty, pure: false } }
+        fail p.bad("cannot use $op on a matrix")
+    }
+    if !a.ty.is_num() || !b.ty.is_num() { fail p.bad("cannot use $op here") }
+    let n = meet_size(a.ty.n, b.ty.n)
+    let k = meet(a.ty.k, b.ty.k)
+    let x = p.fit(a, k, n)
+    let y = p.fit(b, k, n)
+    match op {
+        "==" => Ex { s: if n > 1 { "all($x == $y)" } else { "($x == $y)" }, ty: BOOL, pure: pure && n == 1 }
+        "!=" => Ex { s: if n > 1 { "any($x != $y)" } else { "($x != $y)" }, ty: BOOL, pure: pure && n == 1 }
+        "<" | ">" | "<=" | ">=" => Ex { s: "($x $op $y)", ty: Ty { k: .Bool, n }, pure }
+        "%" if k is .Float => Ex { s: "lw_mod(${p.to(a, vec(n))}, ${p.to(b, vec(n))})", ty: vec(n), pure: false }
+        "&" | "|" | "^" | "<<" | ">>" if k is .Float => { fail p.bad("cannot use $op on floats") }
+        _ => Ex { s: "($x $op $y)", ty: Ty { k, n }, pure }
+    }
+}
+
+// Expressions.
+
+priv fn level(op: str) -> u64 {
+    match op {
+        "||" => 1, "^^" => 2, "&&" => 3, "|" => 4, "^" => 5, "&" => 6, "==" | "!=" => 7, "<" | ">" | "<=" | ">=" => 8
+        "<<" | ">>" => 9, "+" | "-" => 10, "*" | "/" | "%" => 11, _ => 0
+    }
+}
+
+/// A whole expression, commas included.
+priv fn P.expr(mut p: P) -> Ex fails { pf.scene.Error } {
+    let e = p.assign()?
+    while p.eat(",") { let f = p.assign()?; e = Ex { s: "(${e.s}, ${f.s})", ty: f.ty, pure: false } }
+    e
+}
+
+priv fn P.assign(mut p: P) -> Ex fails { pf.scene.Error } {
+    let a = p.ternary()?
+    let op = p.peek()
+    match op {
+        "=" => { p.i += 1; let b = p.assign()?; Ex { s: "${a.s} = ${p.to(b, a.ty)}", ty: a.ty, pure: false } }
+        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" => {
+            p.i += 1
+            let b = p.assign()?
+            let r = p.binary(op[0..1], a, b)?
+            Ex { s: "${a.s} = ${p.to(r, a.ty)}", ty: a.ty, pure: false }
+        }
+        _ => a
+    }
+}
+
+priv fn P.ternary(mut p: P) -> Ex fails { pf.scene.Error } {
+    let c = p.chain(0)?
+    if !p.eat("?") { return c }
+    let a = p.assign()?
+    p.want(":")?
+    let b = p.assign()?
+    if !a.ty.is_num() || !b.ty.is_num() { return Ex { s: "(${p.to(c, BOOL)} ? ${a.s} : ${b.s})", ty: a.ty, pure: false } }
+    let k = if a.ty.k == b.ty.k { a.ty.k } else { meet(a.ty.k, b.ty.k) }
+    let n = std.num.max(meet_size(a.ty.n, b.ty.n), 1)
+    if c.ty.n > 1 {
+        let t = Ty { k, n: c.ty.n }
+        return Ex { s: "select(${p.to(b, t)}, ${p.to(a, t)}, ${p.to(c, Ty { k: .Bool, n: c.ty.n })})", ty: t, pure: false }
+    }
+    let t = Ty { k, n }
+    Ex { s: "(${p.to(c, BOOL)} ? ${p.to(a, t)} : ${p.to(b, t)})", ty: t, pure: a.pure && b.pure && c.pure }
+}
+
+priv fn P.chain(mut p: P, min: u64) -> Ex fails { pf.scene.Error } {
+    let a = p.unary()?
+    while true {
+        let op = p.peek()
+        let r = level(op)
+        if r == 0 || r <= min { break }
+        p.i += 1
+        let b = p.chain(r)?
+        a = p.binary(op, a, b)?
+    }
+    a
+}
+
+priv fn P.unary(mut p: P) -> Ex fails { pf.scene.Error } {
+    let op = p.peek()
+    match op {
+        "-" => { p.i += 1; let e = p.unary()?; if e.ty.k is .Bool { e = Ex { s: p.to(e, Ty { k: .Int, n: e.ty.n }), ty: Ty { k: .Int, n: e.ty.n }, pure: e.pure } }; Ex { s: "(-${e.s})", ty: e.ty, pure: e.pure } }
+        "+" => { p.i += 1; p.unary()? }
+        "!" => { p.i += 1; let e = p.unary()?; let t = Ty { k: .Bool, n: e.ty.n }; Ex { s: "(!${p.to(e, t)})", ty: t, pure: e.pure } }
+        "~" => { p.i += 1; let e = p.unary()?; Ex { s: "(~${e.s})", ty: e.ty, pure: e.pure } }
+        "++" | "--" => { p.i += 1; let e = p.unary()?; Ex { s: "$op${e.s}", ty: e.ty, pure: false } }
+        _ => { let e = p.primary()?; p.postfix(move e)? }
+    }
+}
+
+priv fn P.postfix(mut p: P, move e: Ex) -> Ex fails { pf.scene.Error } {
+    while true {
+        if p.eat("[") {
+            let i = p.expr()?
+            p.want("]")?
+            let ty = if e.ty.arr > 0 { e.ty.one() } else if e.ty.k is .Mat { vec(e.ty.n) } else { Ty { k: e.ty.k } }
+            e = Ex { s: "${e.s}[${p.to(i, if i.ty.k is .Uint { i.ty } else { INT })}]", ty, pure: false }
+        } else if p.eat(".") {
+            let f = p.word()?
+            if e.ty.k is .Named {
+                let field: Option<(str, Ty)> = .None
+                for x in p.named[e.ty.id].fields { if x.name == f { field = .Some((x.emit.clone(), x.ty)) } }
+                let .Some(x) = field else { fail p.bad("no field $f") }
+                e = Ex { s: "${e.s}.${x.0}", ty: x.1, pure: false }
+            } else if f == "Sample" || f == "SampleLevel" {
+                fail p.bad("raw HLSL sampling")
+            } else {
+                let sw = ""
+                for c in f.chars() {
+                    sw.push(match c { 'x' | 'r' | 's' => "x", 'y' | 'g' | 't' => "y", 'z' | 'b' | 'p' => "z", 'w' | 'a' | 'q' => "w", _ => { fail p.bad("no component $f") } })
+                }
+                let t = Ty { k: e.ty.k, n: f.len() }
+                e = if e.ty.n == 1 { Ex { s: if f.len() == 1 { e.s.clone() } else { "${p.name(t)}(${e.s})" }, ty: t, pure: e.pure } } else { Ex { s: "${e.s}.$sw", ty: t, pure: false } }
+            }
+        } else if p.at("++") || p.at("--") {
+            e = Ex { s: "${e.s}${p.peek()}", ty: e.ty, pure: false }
+            p.i += 1
+        } else { break }
+    }
+    e
+}
+
+priv fn P.args(mut p: P) -> Vec<Ex> fails { pf.scene.Error } {
+    let out: Vec<Ex> = []
+    if p.eat(")") { return out }
+    if p.at("void") && p.ahead(1) == ")" { p.i += 2; return out }
+    while true {
+        out.push(p.assign()?)
+        if p.eat(")") { break }
+        p.want(",")?
+    }
+    out
+}
+
+priv fn P.primary(mut p: P) -> Ex fails { pf.scene.Error } {
+    if p.i >= p.t.len() { fail p.bad("unexpected end") }
+    let t = p.t[p.i].clone()
+    p.i += 1
+    match t.k {
+        .Real => { return Ex { s: t.s, ty: FLOAT } }
+        .Int => {
+            // GLSL has octal literals, but no shader means them.
+            let s = t.s.clone()
+            while s.len() > 1 && s.starts_with("0") && !s.starts_with("0x") && !s.starts_with("0X") && s.byte(1) != 'u' { s = s[1..].clone() }
+            return Ex { ty: if s.ends_with("u") { Ty { k: .Uint } } else { INT }, s }
+        }
+        .Op => {
+            if t.s == "(" {
+                // `(float2)x` is a cast; `(x)` is a group.
+                if p.ahead(1) == ")" && type_named(p, p.peek()) is .Some(ty) {
+                    p.i += 2
+                    let e = p.unary()?
+                    return Ex { s: p.to(e, ty), ty, pure: false }
+                }
+                let e = p.expr()?
+                p.want(")")?
+                return Ex { s: "(${e.s})", ty: e.ty, pure: e.pure }
+            }
+            if t.s == "{" { return p.list(VOID)? }
+            p.i -= 1
+            fail p.bad("unexpected ${t.s}")
+        }
+        _ => {}
+    }
+    if t.s == "true" || t.s == "false" { return Ex { s: t.s, ty: BOOL } }
+    if p.at("(") || p.at("[") {
+        if type_named(p, t.s) is .Some(ty) {
+            if p.eat("[") {
+                // `float[3](a, b, c)`
+                let n = if p.at("]") { 0 } else { p.constant()? }
+                p.want("]")?
+                p.want("(")?
+                let items = p.args()?
+                return p.array(items, Ty { arr: if n == 0 { items.len() } else { n }, ..ty })
+            }
+            p.i += 1
+            let a = p.args()?
+            return p.construct(ty, a)?
+        }
+    }
+    if p.eat("(") {
+        let a = p.args()?
+        return p.call(t.s, a)?
+    }
+    // The innermost declaration wins.
+    let k = p.syms.len()
+    while k > 0 {
+        k -= 1
+        if p.syms[k].name != t.s { continue }
+        let (ty, emit, at) = (p.syms[k].ty, p.syms[k].emit.clone(), p.syms[k].at)
+        if at is .Uniform { p.used.insert(t.s.clone()) }
+        // A spectrum may be read as rows of four: `[i / 4][i % 4]`.
+        if at is .Uniform && t.s.starts_with("g_AudioSpectrum") && p.eat("[") {
+            let row = p.expr()?
+            p.want("]")?
+            if p.eat("[") {
+                let col = p.expr()?
+                p.want("]")?
+                return Ex { s: "$emit[${p.to(row, INT)} * 4 + ${p.to(col, INT)}]", ty: FLOAT, pure: false }
+            }
+            return Ex { s: "$emit[${p.to(row, INT)}]", ty: FLOAT, pure: false }
+        }
+        return Ex { s: emit, ty, pure: at is .Constant }
+    }
+    p.i -= 1
+    fail p.bad("unknown name ${t.s}")
+}
+
+priv fn P.array(p: P, items: Vec<Ex>, t: Ty) -> Ex {
+    let s = "{"
+    let pure = true
+    for i in 0..items.len() { if i > 0 { s.push(", ") }; s.push(p.to(items[i], t.one())); pure = pure && items[i].pure }
+    s.push("}")
+    Ex { s, ty: t, pure }
+}
+
+/// `{a, b}` after its brace; the wanted type is filled in by the declaration.
+priv fn P.list(mut p: P, t: Ty) -> Ex fails { pf.scene.Error } {
+    let items: Vec<Ex> = []
+    while !p.eat("}") { items.push(p.assign()?); if !p.at("}") { p.want(",")? } }
+    p.array(items, if t.k is .Void && !items.is_empty() { Ty { arr: items.len(), ..items[0].ty } } else { t })
+}
+
+priv fn P.construct(p: P, ty: Ty, a: Vec<Ex>) -> Ex fails { pf.scene.Error } {
+    let pure = a.all { x => x.pure }
+    if a.is_empty() { return Ex { s: "${p.name(ty)}()", ty, pure: false } }
+    if ty.k is .Named { return Ex { s: "${p.name(ty)}${p.array(a, Ty { arr: a.len(), ..a[0].ty }).s}", ty, pure: false } }
+    if ty.k is .Mat {
+        if a.len() == 1 && a[0].ty.k is .Mat { return Ex { s: p.to(a[0], ty), ty, pure: false } }
+        if a.len() == 1 { return Ex { s: "${p.name(ty)}(${p.to(a[0], FLOAT)})", ty, pure: false } }
+        let s = "${p.name(ty)}("
+        for i in 0..a.len() {
+            if i > 0 { s.push(", ") }
+            // One vector per column, else a run of numbers.
+            s.push(p.to(a[i], if a.len() == ty.c { vec(ty.n) } else { vec(a[i].ty.n) }))
+        }
+        s.push(")")
+        return Ex { s, ty, pure: false }
+    }
+    if a.len() == 1 { return Ex { s: if a[0].ty.is_num() { "(${p.to(a[0], ty)})" } else { "${p.name(ty)}(${a[0].s})" }, ty, pure } }
+    let s = "${p.name(ty)}("
+    let left = ty.n
+    for i in 0..a.len() {
+        if left == 0 { break }
+        let n = std.num.min(a[i].ty.n, left)
+        if i > 0 { s.push(", ") }
+        s.push(p.to(a[i], Ty { k: ty.k, n }))
+        left -= n
+    }
+    for _k in 0..left { s.push(", 0") }
+    s.push(")")
+    Ex { s, ty, pure }
+}
+
+priv fn P.call(mut p: P, name: str, a: Vec<Ex>) -> Ex fails { pf.scene.Error } {
+    // The shader's own function wins over a built-in of the same name; the closest overload is called.
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    for i in 0..p.funs.len() {
+        if p.funs[i].name != name || p.funs[i].params.len() != a.len() { continue }
+        let s: u64 = 1
+        for k in 0..a.len() { s += if p.funs[i].params[k] == a[k].ty { 4 } else if p.funs[i].params[k].n == a[k].ty.n { 1 } else { 0 } }
+        if s > score { score = s; best = .Some(i) }
+    }
+    if best is .Some(i) {
+        let s = "${p.funs[i].emit}("
+        let before = ""
+        let after = ""
+        for k in 0..a.len() {
+            if k > 0 { s.push(", ") }
+            let want = p.funs[i].params[k]
+            if p.funs[i].outs[k] && (a[k].ty != want || swizzled(a[k].s)) {
+                // Metal has no reference to part of a vector, so the value goes there and back.
+                p.next += 1
+                let t = "t_${p.next}"
+                before.push("${p.declared(want, t)} = ${p.to(a[k], want)}; ")
+                after.push("${a[k].s} = ${p.to(Ex { s: t.clone(), ty: want }, a[k].ty)}; ")
+                s.push(t)
+                continue
+            }
+            s.push(if p.funs[i].outs[k] { a[k].s.clone() } else { p.to(a[k], want) })
+            if want.k is .Sampler | .Shadow { s.push(", ${a[k].s}_s") }
+        }
+        s.push(")")
+        let ret = p.funs[i].ret
+        if !before.is_empty() { s = if ret.k is .Void { "({ $before$s; $after})" } else { "({ $before${p.name(ret)} r = $s; ${after}r; })" } }
+        return Ex { s, ty: ret, pure: false }
+    }
+    p.builtin(name, a)?
+}
+
+/// Does this end in `.xy`? Struct fields are all named `x_..`, so theirs never look like it.
+priv fn swizzled(s: str) -> bool {
+    let i = s.len()
+    while i > 0 && (s.byte(i - 1) >= 'w' && s.byte(i - 1) <= 'z') { i -= 1 }
+    i > 0 && i < s.len() && s.byte(i - 1) == '.'
+}
+
+/// Every argument in the size and kind they meet in, as `f(a, b)`; floats unless `ints` and all are.
+priv fn P.same(p: P, f: str, a: Vec<Ex>, ints: bool) -> Ex {
+    let n: u64 = 1
+    let k: Kind = if ints { .Bool } else { .Float }
+    for x in a { n = meet_size(n, x.ty.n); k = meet(k, x.ty.k) }
+    let t = Ty { k, n }
+    let s = "$f("
+    for i in 0..a.len() { if i > 0 { s.push(", ") }; s.push(p.to(a[i], t)) }
+    s.push(")")
+    Ex { s, ty: t, pure: false }
+}
+
+priv fn P.builtin(p: P, name: str, a: Vec<Ex>) -> Ex fails { pf.scene.Error } {
+    let need: u64 = match name { "texSample2DLod" | "textureLod" | "texture2DLod" | "texSample2DCompare" | "mix" | "lerp" | "clamp" | "smoothstep" | "refract" | "faceforward" => 3
+        "texSample2D" | "texture2D" | "texture" | "texSample2DBackBuffer" | "mul" | "mod" | "fmod" | "pow" | "step" | "max" | "min" | "dot" | "cross" | "reflect" | "distance" | "atan2" | "texelFetch" | "ldexp" => 2, _ => 1 }
+    if a.len() < need { fail p.bad("$name takes $need arguments") }
+    match name {
+        "texSample2D" | "texture2D" | "texture" | "texSample2DBackBuffer" => {
+            let lod = if p.stage is .Vertex { ", level(0)" } else if a.len() > 2 { ", bias(${p.to(a[2], FLOAT)})" } else { "" }
+            Ex { s: "${a[0].s}.sample(${a[0].s}_s, ${p.to(a[1], vec(2))}$lod)", ty: vec(4), pure: false }
+        }
+        "texSample2DLod" | "textureLod" | "texture2DLod" => Ex { s: "${a[0].s}.sample(${a[0].s}_s, ${p.to(a[1], vec(2))}, level(${p.to(a[2], FLOAT)}))", ty: vec(4), pure: false }
+        "texSample2DCompare" => Ex { s: "${a[0].s}.sample_compare(${a[0].s}_s, ${p.to(a[1], vec(2))}, ${p.to(a[2], FLOAT)}, level(0))", ty: FLOAT, pure: false }
+        "texelFetch" | "texLoad2D" => Ex { s: "${a[0].s}.read(${p.to(a[1], Ty { k: .Uint, n: 2 })})", ty: vec(4), pure: false }
+        "textureSize" => Ex { s: "int2(${a[0].s}.get_width(), ${a[0].s}.get_height())", ty: Ty { k: .Int, n: 2 }, pure: false }
+        "mul" => p.binary("*", a[1], a[0])?
+        "CAST2" => p.construct(vec(2), a)?, "CAST3" => p.construct(vec(3), a)?, "CAST4" => p.construct(vec(4), a)?
+        "CAST3X3" => p.construct(mat(3, 3), a)?, "CAST4X4" => p.construct(mat(4, 4), a)?
+        "CASTU" => p.construct(Ty { k: .Uint }, a)?, "CASTF" => p.construct(FLOAT, a)?, "CASTI" => p.construct(INT, a)?
+        "mix" | "lerp" => {
+            // The engine widens a colour without alpha here instead of cutting the other one.
+            let n = std.num.max(a[0].ty.n, a[1].ty.n)
+            let t = vec(if a[2].ty.n > 1 { meet_size(n, a[2].ty.n) } else { n })
+            Ex { s: "mix(${p.to(a[0], t)}, ${p.to(a[1], t)}, ${p.to(a[2], t)})", ty: t, pure: false }
+        }
+        "frac" | "fract" => p.same("fract", a, false)
+        "ddx" | "dFdx" => p.same("dfdx", a, false), "ddy" | "dFdy" => p.same("dfdy", a, false)
+        "inversesqrt" | "rsqrt" => p.same("rsqrt", a, false)
+        "atan" if a.len() == 2 => p.same("atan2", a, false)
+        "mod" => p.same("lw_mod", a, false)
+        "radians" => { let e = p.same("", a, false); Ex { s: "(${e.s} * 0.017453292519943295)", ty: e.ty, pure: false } }
+        "degrees" => { let e = p.same("", a, false); Ex { s: "(${e.s} * 57.29577951308232)", ty: e.ty, pure: false } }
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "tanh" | "exp" | "exp2" | "log" | "log2" | "log10" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "saturate" | "fwidth" | "pow" | "step" | "smoothstep" | "fmod" => p.same(name, a, false)
+        "abs" | "min" | "max" | "clamp" | "sign" => { let e = p.same(name, a, name != "sign"); e }
+        "length" => if a[0].ty.n == 1 { p.same("abs", a, false) } else { let e = p.same("length", a, false); Ex { s: e.s, ty: FLOAT, pure: false } }
+        "distance" => { let e = p.same("lw_distance", a, false); Ex { s: e.s, ty: FLOAT, pure: false } }
+        "dot" => { let e = p.same("lw_dot", a, false); Ex { s: e.s, ty: FLOAT, pure: false } }
+        "normalize" => if a[0].ty.n == 1 { p.same("sign", a, false) } else { p.same("normalize", a, false) }
+        "cross" => Ex { s: "cross(${p.to(a[0], vec(3))}, ${p.to(a[1], vec(3))})", ty: vec(3), pure: false }
+        "reflect" | "faceforward" => p.same(name, a, false)
+        "refract" => { let t = vec(meet_size(a[0].ty.n, a[1].ty.n)); Ex { s: "refract(${p.to(a[0], t)}, ${p.to(a[1], t)}, ${p.to(a[2], FLOAT)})", ty: t, pure: false } }
+        "transpose" => Ex { s: "transpose(${a[0].s})", ty: mat(a[0].ty.n, a[0].ty.c), pure: false }
+        "determinant" => Ex { s: "determinant(${a[0].s})", ty: FLOAT, pure: false }
+        "inverse" => Ex { s: "lw_inverse(${a[0].s})", ty: a[0].ty, pure: false }
+        "lessThan" => p.binary("<", a[0], a[1])?, "greaterThan" => p.binary(">", a[0], a[1])?
+        "lessThanEqual" => p.binary("<=", a[0], a[1])?, "greaterThanEqual" => p.binary(">=", a[0], a[1])?
+        "any" | "all" => Ex { s: if a[0].ty.n == 1 { p.to(a[0], BOOL) } else { "$name(${p.to(a[0], Ty { k: .Bool, n: a[0].ty.n })})" }, ty: BOOL, pure: false }
+        "not" => Ex { s: "(!${a[0].s})", ty: a[0].ty, pure: false }
+        "isnan" | "isinf" => Ex { s: "$name(${a[0].s})", ty: Ty { k: .Bool, n: a[0].ty.n }, pure: false }
+        "floatBitsToInt" | "asint" => cast_bits(p, a[0], .Int), "floatBitsToUint" | "asuint" => cast_bits(p, a[0], .Uint), "intBitsToFloat" | "uintBitsToFloat" | "asfloat" => cast_bits(p, a[0], .Float)
+        "clip" => {
+            let low = a[0].s.clone()
+            if a[0].ty.n > 1 { low = "min(${a[0].s}.x, ${a[0].s}.y)" }
+            if a[0].ty.n > 2 { low = "min($low, ${a[0].s}.z)" }
+            if a[0].ty.n > 3 { low = "min($low, ${a[0].s}.w)" }
+            Ex { s: "lw_clip($low)", ty: VOID, pure: false }
+        }
+        _ => { fail p.bad("unknown function $name") }
+    }
+}
+
+priv fn cast_bits(p: P, e: Ex, k: Kind) -> Ex { let t = Ty { k, n: e.ty.n }; Ex { s: "as_type<${p.name(t)}>(${e.s})", ty: t, pure: false } }
+
+// Statements.
+
+priv fn qualifier(s: str) -> bool { s == "const" || s == "highp" || s == "mediump" || s == "lowp" || s == "static" || s == "flat" || s == "precise" || s == "inline" }
+
+/// A constant integer, for array sizes.
+priv fn P.constant(mut p: P) -> u64 fails { pf.scene.Error } {
+    let c = Cond { t: [], i: 0 }
+    let depth: u64 = 0
+    while p.i < p.t.len() && !(depth == 0 && p.at("]")) {
+        let x = p.t[p.i].clone()
+        if x.s == "(" { depth += 1 } else if x.s == ")" && depth > 0 { depth -= 1 }
+        if p.ints.lookup(x.s) is .Some(v) { x = Tok { k: .Int, s: std.text.show(v) } }
+        c.t.push(move x)
+        p.i += 1
+    }
+    let v = c.level(0)
+    if v <= 0 || v > 65536 { fail p.bad("bad array size") }
+    v.to_u64()
+}
+
+/// `[N]` after a name; `.arr` is `std.u64.MAX` for `[]`.
+priv fn P.suffix(mut p: P, t: Ty) -> Ty fails { pf.scene.Error } {
+    if !p.eat("[") { return t }
+    if p.eat("]") { return Ty { arr: std.u64.MAX, ..t } }
+    let arr = p.constant()?
+    p.want("]")?
+    Ty { arr, ..t }
+}
+
+/// Is a declaration next?
+priv fn P.declares(p: P) -> bool {
+    if qualifier(p.peek()) { return true }
+    p.i + 1 < p.t.len() && p.t[p.i].k == .Word && p.t[p.i + 1].k == .Word && type_named(p, p.peek()) is .Some(_)
+}
+
+/// `T a = x, b[2];` inside a function, without the closing `;`.
+priv fn P.locals(mut p: P) -> str fails { pf.scene.Error } {
+    let is_const = false
+    while qualifier(p.peek()) { if p.peek() == "const" { is_const = true }; p.i += 1 }
+    let base = type_named(p, p.peek()) ?? VOID
+    if base.k is .Void { fail p.bad("expected a type") }
+    p.i += 1
+    base = p.suffix(base)?
+    let out = ""
+    while true {
+        let name = p.word()?
+        let t = p.suffix(base)?
+        let init: Option<Ex> = .None
+        if p.eat("=") {
+            let e = if p.eat("{") { p.list(t)? } else { p.assign()? }
+            if t.arr == std.u64.MAX { t = Ty { arr: e.ty.arr, ..t } }
+            if is_const && e.ty.k is .Int && e.pure { note_int(mut p, name, e.s) }
+            init = .Some(e)
+        }
+        // A shadowing local may use the outer one in its own initializer, so each gets its own name.
+        p.next += 1
+        let emit = "l_${name}_${p.next}"
+        out.push(p.declared(t, emit))
+        // Shaders do read variables they never wrote; Direct3D gives zero.
+        out.push(match init { .Some(e) => " = ${p.to(e, t)}", .None => if t.arr > 0 || t.k is .Named { " = {}" } else { " = ${p.name(t)}(0)" } })
+        p.syms.push(Sym { name, ty: t, emit, at: .Local })
+        if !p.eat(",") { break }
+        out.push("; ")
+    }
+    out
+}
+
+priv fn note_int(mut p: P, name: str, s: str) {
+    let toks: Vec<Tok> = []
+    lex(s, mut toks)
+    let c = Cond { t: toks, i: 0 }
+    p.ints.insert(name.clone(), c.level(0))
+}
+
+priv fn P.block(mut p: P, mut out: str) fails { pf.scene.Error } {
+    let mark = p.syms.len()
+    out.push("{\n")
+    while !p.eat("}") {
+        if p.i >= p.t.len() { fail p.bad("unclosed block") }
+        p.statement(mut out)?
+    }
+    out.push("}\n")
+    p.syms.truncate(mark)
+}
+
+priv fn P.cond(mut p: P) -> str fails { pf.scene.Error } {
+    p.want("(")?
+    let e = p.expr()?
+    p.want(")")?
+    p.to(e, BOOL)
+}
+
+priv fn P.statement(mut p: P, mut out: str) fails { pf.scene.Error } {
+    let w = p.peek()
+    match w {
+        ";" => { p.i += 1 }
+        "{" => { p.i += 1; p.block(mut out)? }
+        "if" => {
+            p.i += 1
+            let c = p.cond()?
+            out.push("if ($c) {\n")
+            p.scoped(mut out)?
+            out.push("}\n")
+            if p.eat("else") { out.push("else {\n"); p.scoped(mut out)?; out.push("}\n") }
+        }
+        "for" => {
+            p.i += 1
+            let mark = p.syms.len()
+            p.want("(")?
+            let init = if p.at(";") { "" } else if p.declares() { p.locals()? } else { p.expr()?.s }
+            p.want(";")?
+            let c = if p.at(";") { "true" } else { let e = p.expr()?; p.to(e, BOOL) }
+            p.want(";")?
+            let step = if p.at(")") { "" } else { p.expr()?.s }
+            p.want(")")?
+            // The init may declare several types' worth of locals, so it sits in its own scope.
+            out.push("{ $init;\nfor (; $c; $step) {\n")
+            p.scoped(mut out)?
+            out.push("}}\n")
+            p.syms.truncate(mark)
+        }
+        "while" => { p.i += 1; let c = p.cond()?; out.push("while ($c) {\n"); p.scoped(mut out)?; out.push("}\n") }
+        "do" => {
+            p.i += 1
+            out.push("do {\n")
+            p.scoped(mut out)?
+            p.want("while")?
+            let c = p.cond()?
+            p.want(";")?
+            out.push("} while ($c);\n")
+        }
+        "return" => {
+            p.i += 1
+            if p.eat(";") { out.push("return;\n"); return }
+            let e = p.expr()?
+            p.want(";")?
+            out.push(if p.ret.k is .Void { "return;\n" } else { "return ${p.to(e, p.ret)};\n" })
+        }
+        "break" | "continue" => { p.i += 1; p.want(";")?; out.push("$w;\n") }
+        "discard" => { p.i += 1; p.want(";")?; out.push("discard_fragment();\n") }
+        _ => {
+            if w.starts_with("[") && (p.ahead(1) == "unroll" || p.ahead(1) == "loop" || p.ahead(1) == "branch" || p.ahead(1) == "flatten") { while !p.eat("]") { p.i += 1 }; return }
+            let s = if p.declares() { p.locals()? } else { p.expr()?.s }
+            p.want(";")?
+            out.push(s)
+            out.push(";\n")
+        }
+    }
+}
+
+priv fn P.scoped(mut p: P, mut out: str) fails { pf.scene.Error } {
+    let mark = p.syms.len()
+    p.statement(mut out)?
+    p.syms.truncate(mark)
+}
+
+// Declarations at file scope.
+
+priv fn P.file(mut p: P) fails { pf.scene.Error } {
+    // An include may use a texture the file declares further down, so uniforms come first.
+    let depth: u64 = 0
+    while p.i < p.t.len() {
+        if p.at("{") { depth += 1 } else if p.at("}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && p.at("uniform") && type_named(p, p.ahead(1)) is .Some(_) { p.global("uniform")?; continue }
+        p.i += 1
+    }
+    p.i = 0
+    while p.i < p.t.len() {
+        let w = p.peek()
+        match w {
+            ";" => p.i += 1
+            "precision" => { while !p.eat(";") { p.i += 1 } }
+            "struct" => p.structure()?
+            "uniform" | "varying" | "attribute" => p.global(w)?
+            // System values the HLSL side declares; Metal hands them to the entry point.
+            "in" | "out" => { while p.i < p.t.len() && !p.eat(";") { p.i += 1 } }
+            _ => p.other()?
+        }
+    }
+}
+
+priv fn P.structure(mut p: P) fails { pf.scene.Error } {
+    p.i += 1
+    let name = p.word()?
+    p.want("{")?
+    let fields: Vec<Sym> = []
+    let text = "struct x_$name {\n"
+    while !p.eat("}") {
+        while qualifier(p.peek()) { p.i += 1 }
+        let .Some(base) = type_named(p, p.peek()) else { fail p.bad("expected a type") }
+        p.i += 1
+        while true {
+            let f = p.word()?
+            let t = p.suffix(base)?
+            text.push("${p.declared(t, "x_$f")};\n")
+            fields.push(Sym { name: f.clone(), ty: t, emit: "x_$f", at: .Local })
+            if !p.eat(",") { break }
+        }
+        p.want(";")?
+    }
+    p.want(";")?
+    p.consts.push("$text};\n")
+    p.named.push(Named { name, fields })
+}
+
+priv fn P.global(mut p: P, what: str) fails { pf.scene.Error } {
+    p.i += 1
+    while qualifier(p.peek()) { p.i += 1 }
+    let .Some(base) = type_named(p, p.peek()) else { fail p.bad("unknown type") }
+    p.i += 1
+    while true {
+        let name = p.word()?
+        let t = p.suffix(base)?
+        if p.eat("=") { let _ = p.assign()? }
+        let known = p.syms.any { s => s.name == name }
+        if !known && !name.starts_with("gl_") {
+            match what {
+                "uniform" if t.k is .Sampler | .Shadow => {
+                    p.samplers.push(Sym { name: name.clone(), ty: t, emit: "x_$name", at: .Uniform })
+                    p.syms.push(Sym { emit: "x_$name", name, ty: t, at: .Uniform })
+                }
+                "uniform" => {
+                    p.uniforms.push(Sym { name: name.clone(), ty: t, emit: "", at: .Uniform })
+                    p.syms.push(Sym { emit: "u.x_$name", name, ty: t, at: .Uniform })
+                }
+                "attribute" => {
+                    p.attributes.push(Varying { name: name.clone(), ty: t })
+                    p.syms.push(Sym { emit: "x_$name", name, ty: t, at: .Attribute })
+                }
+                _ => {
+                    p.varyings.push(Varying { name: name.clone(), ty: t })
+                    p.syms.push(Sym { emit: "x_$name", name, ty: t, at: .Varying })
+                }
+            }
+        }
+        if !p.eat(",") { break }
+    }
+    p.want(";")?
+}
+
+/// A function or a global variable.
+priv fn P.other(mut p: P) fails { pf.scene.Error } {
+    let is_const = false
+    while qualifier(p.peek()) { if p.peek() == "const" { is_const = true }; p.i += 1 }
+    let .Some(base) = type_named(p, p.peek()) else { fail p.bad("expected a declaration") }
+    p.i += 1
+    base = p.suffix(base)?
+    let name = p.word()?
+    if p.eat("(") { p.function(base, name)?; return }
+    while true {
+        let t = p.suffix(base)?
+        let e: Option<Ex> = .None
+        if p.eat("=") {
+            let v = if p.eat("{") { p.list(t)? } else { p.assign()? }
+            if t.arr == std.u64.MAX { t = Ty { arr: v.ty.arr, ..t } }
+            e = .Some(v)
+        }
+        let emit = "x_$name"
+        let fixed = if e is .Some(v) { is_const && v.pure } else { false }
+        let init = match e { .Some(v) => p.to(v, t), .None => if t.arr > 0 || t.k is .Named { "{}" } else { "${p.name(t)}(0)" } }
+        if fixed {
+            p.consts.push("constant ${p.declared(t, emit)} = $init;\n")
+            if t.k is .Int { note_int(mut p, name, init) }
+        } else { p.members.push("${p.declared(t, emit)} = $init;\n") }
+        p.syms.push(Sym { name, ty: t, emit, at: if fixed { .Constant } else { .Global } })
+        if !p.eat(",") { break }
+        name = p.word()?
+    }
+    p.want(";")?
+}
+
+priv fn P.function(mut p: P, ret: Ty, name: str) fails { pf.scene.Error } {
+    let mark = p.syms.len()
+    let params: Vec<Ty> = []
+    let outs: Vec<bool> = []
+    p.next += 1
+    let emit = if name == "main" { "x_main" } else { "f_${name}_${p.next}" }
+    let head = "${p.name(ret)} $emit("
+    if p.at("void") && p.ahead(1) == ")" { p.i += 1 }
+    while !p.eat(")") {
+        let out = false
+        while qualifier(p.peek()) || p.at("in") || p.at("out") || p.at("inout") { if p.at("out") || p.at("inout") { out = true }; p.i += 1 }
+        let .Some(base) = type_named(p, p.peek()) else { fail p.bad("expected a parameter type") }
+        p.i += 1
+        let t = p.suffix(base)?
+        p.next += 1
+        let arg = "a_${p.next}"
+        if !params.is_empty() { head.push(", ") }
+        if !p.at(",") && !p.at(")") {
+            let n = p.word()?
+            t = p.suffix(t)?
+            p.syms.push(Sym { name: n, ty: t, emit: arg.clone(), at: .Local })
+        }
+        head.push(match t.k {
+            .Sampler | .Shadow => "${p.name(t)} $arg, sampler ${arg}_s"
+            _ => if t.arr > 0 { "thread ${p.name(t)} (&$arg)[${t.arr}]" } else if out { "thread ${p.name(t)}& $arg" } else { "${p.name(t)} $arg" }
+        })
+        params.push(t)
+        outs.push(out)
+        if !p.at(")") { p.want(",")? }
+    }
+    head.push(")")
+    // A prototype: the definition that follows is what gets called.
+    if p.eat(";") { p.syms.truncate(mark); return }
+    p.funs.push(Fun { name: name.clone(), ret, params, outs, emit })
+    p.want("{")?
+    p.ret = ret
+    let body = ""
+    p.block(mut body)?
+    p.syms.truncate(mark)
+    p.code.push("$head $body")
+}
+
+// Putting the Metal source together.
+
+pub const PRELUDE: str = r#"#include <metal_stdlib>
+using namespace metal;
+template <typename T> T lw_mod(T a, T b) { return a - b * floor(a / b); }
+inline float lw_dot(float a, float b) { return a * b; }
+template <int N> float lw_dot(vec<float, N> a, vec<float, N> b) { return dot(a, b); }
+inline float lw_distance(float a, float b) { return abs(a - b); }
+template <int N> float lw_distance(vec<float, N> a, vec<float, N> b) { return distance(a, b); }
+inline void lw_clip(float x) { if (x < 0.0) discard_fragment(); }
+inline float2x2 lw_mat2(float2x2 m) { return m; }
+inline float2x2 lw_mat2(float3x3 m) { return float2x2(m[0].xy, m[1].xy); }
+inline float2x2 lw_mat2(float4x4 m) { return float2x2(m[0].xy, m[1].xy); }
+inline float3x3 lw_mat3(float2x2 m) { return float3x3(float3(m[0], 0), float3(m[1], 0), float3(0, 0, 1)); }
+inline float3x3 lw_mat3(float3x3 m) { return m; }
+inline float3x3 lw_mat3(float4x3 m) { return float3x3(m[0], m[1], m[2]); }
+inline float3x3 lw_mat3(float4x4 m) { return float3x3(m[0].xyz, m[1].xyz, m[2].xyz); }
+inline float4x4 lw_mat4(float3x3 m) { return float4x4(float4(m[0], 0), float4(m[1], 0), float4(m[2], 0), float4(0, 0, 0, 1)); }
+inline float4x4 lw_mat4(float4x3 m) { return float4x4(float4(m[0], 0), float4(m[1], 0), float4(m[2], 0), float4(m[3], 1)); }
+inline float4x4 lw_mat4(float4x4 m) { return m; }
+inline float2x2 lw_inverse(float2x2 m) { return float2x2(float2(m[1][1], -m[0][1]), float2(-m[1][0], m[0][0])) * (1.0 / determinant(m)); }
+inline float3x3 lw_inverse(float3x3 m) {
+    float3 r0 = cross(m[1], m[2]), r1 = cross(m[2], m[0]), r2 = cross(m[0], m[1]);
+    return transpose(float3x3(r0, r1, r2)) * (1.0 / dot(m[0], r0));
+}
+inline float4x4 lw_inverse(float4x4 m) {
+    float4 a = m[0], b = m[1], c = m[2], d = m[3];
+    float3 s = cross(a.xyz, b.xyz), t = cross(c.xyz, d.xyz);
+    float3 u = a.xyz * b.w - b.xyz * a.w, v = c.xyz * d.w - d.xyz * c.w;
+    float k = 1.0 / (dot(s, v) + dot(t, u));
+    s *= k; t *= k; u *= k; v *= k;
+    float3 r0 = cross(b.xyz, v) + t * b.w, r1 = cross(v, a.xyz) - t * a.w;
+    float3 r2 = cross(d.xyz, u) + s * d.w, r3 = cross(u, c.xyz) - s * c.w;
+    return transpose(float4x4(float4(r0, -dot(b.xyz, t)), float4(r1, dot(a.xyz, t)), float4(r2, -dot(d.xyz, s)), float4(r3, dot(c.xyz, s))));
+}
+"#
+
+priv fn sys(n: str, k: Ty) -> Sym { Sym { name: n.clone(), ty: k, emit: "x_$n", at: .Builtin } }
+priv fn has_main(p: P) -> bool { p.funs.any { x => x.name == "main" } }
+
+priv fn P.new(move t: Vec<Tok>, stage: Stage) -> P {
+    let p = P { t, stage, used: Set.new(), ints: Map.new() }
+    if stage is .Vertex {
+        p.syms.push(sys("gl_Position", vec(4)))
+        p.syms.push(sys("gl_VertexID", Ty { k: .Uint }))
+        p.syms.push(sys("gl_InstanceID", Ty { k: .Uint }))
+        p.syms.push(sys("gl_ViewportIndex", Ty { k: .Uint }))
+    } else {
+        p.syms.push(sys("gl_FragColor", vec(4)))
+        p.syms.push(sys("gl_FragCoord", vec(4)))
+        p.syms.push(sys("gl_FrontFacing", BOOL))
+    }
+    p
+}
+
+/// The stage's uniform struct and resource parameters; fills `info`.
+priv fn P.resources(p: P, tag: str, mut info: StageInfo) -> (str, str, str) {
+    let block = "struct U$tag {\n"
+    let any = false
+    for s in p.uniforms {
+        if !p.used.contains(s.name) { continue }
+        any = true
+        let step = s.ty.size()
+        let align = if s.ty.k is .Mat { column(s.ty.n) } else { step }
+        let at = (info.size + align - 1) / align * align
+        info.uniforms.push(Uniform { name: s.name.clone(), ty: s.ty, offset: at, stride: step, column: column(s.ty.n) })
+        info.size = at + step * std.num.max(s.ty.arr, 1)
+        block.push("${p.declared(s.ty, "x_${s.name}")};\n")
+    }
+    if !any { block.push("float lw_none;\n") }
+    block.push("};\n")
+    info.size = (info.size + 15) / 16 * 16
+    let params = ""
+    let args = ""
+    let other: u64 = 0
+    for s in p.samplers {
+        if !p.used.contains(s.name) { continue }
+        let index = texture_index(s.name) ?? { other += 1; 31 + other }
+        let slot = std.num.min(info.textures.len(), 15)
+        info.textures.push(TexSlot { index, slot })
+        params.push(", ${p.name(s.ty)} x_${s.name} [[texture($slot)]], sampler x_${s.name}_s [[sampler($slot)]]")
+        args.push(", x_${s.name}, x_${s.name}_s")
+    }
+    (block, params, args)
+}
+
+pub fn texture_index(name: str) -> Option<u64> {
+    if !name.starts_with("g_Texture") { return .None }
+    (try std.num.parse_u64(name[9..])).ok()
+}
+
+/// The struct that holds one run of a stage: its resources, varyings, globals and functions.
+priv fn P.body(p: P, tag: str) -> str {
+    let s = "struct S$tag {\nconstant U$tag& u;\n"
+    let args = ""
+    let init = ""
+    for x in p.samplers {
+        if !p.used.contains(x.name) { continue }
+        s.push("${p.name(x.ty)} x_${x.name}; sampler x_${x.name}_s;\n")
+        args.push(", ${p.name(x.ty)} t_${x.name}, sampler s_${x.name}")
+        init.push(", x_${x.name}(t_${x.name}), x_${x.name}_s(s_${x.name})")
+    }
+    for x in p.syms { if x.at is .Builtin { s.push("${p.name(x.ty)} ${x.emit} = ${p.name(x.ty)}(0);\n") } }
+    for x in p.varyings { s.push("${p.declared(x.ty, "x_${x.name}")} = {};\n") }
+    for x in p.attributes { s.push("${p.declared(x.ty, "x_${x.name}")} = {};\n") }
+    s.push(p.members)
+    s.push("S$tag(constant U$tag& u_$args) : u(u_)$init {}\n")
+    s.push(p.code)
+    s.push("};\n")
+    s
+}
+
+pub struct Msl {
+    text: str
+    vertex: StageInfo = StageInfo {}
+    fragment: StageInfo = StageInfo {}
+    /// Vertex attributes in slot order.
+    attributes: Vec<Varying> = []
+}
+
+/// Translates a program from its preprocessed stages; the entry points are `lw_vs` and `lw_fs`.
+pub fn translate(move vert: Vec<Tok>, move frag: Vec<Tok>) -> Msl fails { pf.scene.Error } {
+    let v = P.new(move vert, .Vertex)
+    v.file()?
+    let f = P.new(move frag, .Fragment)
+    f.file()?
+    if !has_main(v) || !has_main(f) { fail pf.scene.Error { msg: "shader has no main()" } }
+    let m = Msl { text: PRELUDE.clone() }
+    let (vb, vp, va) = v.resources("v", mut m.vertex)
+    let (fb, fp, fa) = f.resources("f", mut m.fragment)
+    // Constants of the two stages may share names, so each stage has its own namespace.
+    m.text.push("namespace nv {\n${v.consts}$vb${v.body("v")}}\nnamespace nf {\n${f.consts}$fb${f.body("f")}}\n")
+    let link = "struct Link { float4 position [[position]];\n"
+    let store = ""
+    let load = ""
+    // Only what the fragment stage declares travels; arrays go one element at a time.
+    for x in f.varyings {
+        let .Some(i) = v.varyings.find_index { y => y.name == x.name } else { continue }
+        let from = v.varyings[i].ty
+        let flat = if from.k is .Float | .Mat { "" } else { " [[flat]]" }
+        for k in 0..std.num.max(from.arr, 1) {
+            let at = if from.arr > 0 { "[$k]" } else { "" }
+            if x.ty.arr != from.arr { continue }
+            for c in 0..(if from.k is .Mat { from.c } else { 1 }) {
+                let col = if from.k is .Mat { "[$c]" } else { "" }
+                let one = if from.k is .Mat { vec(from.n) } else { from.one() }
+                let field = "x_${x.name}_${k}_$c"
+                link.push("${v.name(one)} $field$flat;\n")
+                store.push("o.$field = s.x_${x.name}$at$col;\n")
+                let e = Ex { s: "i.$field", ty: one }
+                load.push("s.x_${x.name}$at$col = ${f.to(e, if x.ty.k is .Mat { vec(x.ty.n) } else { x.ty.one() })};\n")
+            }
+        }
+    }
+    let input = "struct VIn {\n"
+    let fetch = ""
+    for i in 0..v.attributes.len() {
+        let a = v.attributes[i]
+        input.push("${v.name(a.ty)} x_${a.name} [[attribute($i)]];\n")
+        fetch.push("s.x_${a.name} = i.x_${a.name};\n")
+    }
+    let stage_in = if v.attributes.is_empty() { "" } else { "VIn i [[stage_in]], " }
+    m.text.push("$link};\n$input};\nvertex Link lw_vs(${stage_in}constant nv::Uv& u [[buffer(0)]], uint vid [[vertex_id]], uint iid [[instance_id]]$vp) {\nnv::Sv s(u$va);\ns.x_gl_VertexID = vid; s.x_gl_InstanceID = iid;\n${fetch}s.x_main();\nLink o;\no.position = s.x_gl_Position;\n${store}return o;\n}\n")
+    m.text.push("fragment float4 lw_fs(Link i [[stage_in]], constant nf::Uf& u [[buffer(0)]], bool front [[front_facing]]$fp) {\nnf::Sf s(u$fa);\ns.x_gl_FragCoord = i.position; s.x_gl_FrontFacing = front;\n${load}s.x_main();\nreturn s.x_gl_FragColor;\n}\n")
+    m.attributes = v.attributes
+    m
+}

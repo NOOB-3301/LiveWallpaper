@@ -1,0 +1,48 @@
+/// Checks for developers: `paperflow-tools shaders DIR..` compiles every shader through Metal.
+namespace pf.tools
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pf.mac.Objc, pf.gpu.Metal } {
+        let args = std.os.args()
+        match args.get(0) ?? "" {
+            "shaders" => shaders(args.view_of()[1..])
+            _ => { std.sys.Stdio.eprintln("usage: paperflow-tools shaders DIR.."); 2 }
+        }
+    }
+}
+
+priv fn shaders(roots: [str]) -> u8 needs { std.sys.Host, pf.mac.Objc, pf.gpu.Metal } {
+    let g = pf.gpu.Gpu.open() catch { pf.scene.Error { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+    let good: u64 = 0
+    let failed: u64 = 0
+    for root in roots {
+        let vfs = pf.scene.Vfs.open(root, roots[0]) catch { pf.scene.Error { msg } => { std.sys.Stdio.eprintln(msg); return 1 } }
+        let names: Vec<str> = []
+        fragments("$root/shaders", "", mut names)
+        if vfs.pkg is .Some(p) { for k in p.entries.keys_view() { if k.starts_with("shaders/") && k.ends_with(".frag") { names.push(k[8..k.len() - 5].clone()) } } }
+        for name in names {
+            let r = pf.mac.pooled() { try { check(g, vfs, name)? } }
+            match r {
+                .Ok(_) => good += 1
+                .Err(e) => { failed += 1; std.sys.Stdio.eprintln("FAIL $name: ${e.msg}") }
+            }
+        }
+    }
+    g.close()
+    std.sys.Stdio.eprintln("ok $good failed $failed")
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv fn check(g: pf.gpu.Gpu, vfs: pf.scene.Vfs, name: str) needs { std.sys.Fs, pf.mac.Objc, pf.gpu.Metal } fails { pf.scene.Error } {
+    let s = pf.scene.shader.Source.load(vfs, name)?
+    let m = s.build(Map.new())?
+    pf.mac.Objc.release(g.program(m, .Translucent, 1)?)
+}
+
+priv fn fragments(dir: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let name = "$under${e.name}"
+        if name.ends_with(".frag") { out.push(name[0..name.len() - 5].clone()) }
+        else if !e.name.contains(".") { fragments("$dir/${e.name}", "$name/", mut out) }
+    }
+}

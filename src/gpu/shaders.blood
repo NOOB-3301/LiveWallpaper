@@ -1,0 +1,94 @@
+/// The renderer's own shaders: compositing, blur and bloom, and particles.
+namespace pf.gpu
+
+pub const SHADERS: str = r#"#include <metal_stdlib>
+using namespace metal;
+namespace composite {
+struct VIn { float3 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };
+struct VOut { float4 pos [[position]]; float2 uv; };
+struct U { float4x4 mvp; float4 color; };
+vertex VOut lw_composite_vs(VIn v [[stage_in]], constant U& u [[buffer(0)]]) {
+    VOut o; o.pos = u.mvp * float4(v.pos, 1.0); o.uv = v.uv; return o;
+}
+fragment float4 lw_composite_fs(VOut i [[stage_in]], constant U& u [[buffer(0)]],
+                                texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return t.sample(s, i.uv) * u.color;
+}
+}
+namespace blur {
+struct VIn { float3 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };
+struct VOut { float4 pos [[position]]; float2 uv; };
+struct U { float4x4 mvp; float4 rect; float2 dir; float2 tp; };
+vertex VOut lw_blur_vs(VIn v [[stage_in]], constant U& u [[buffer(0)]]) {
+    VOut o; o.pos = u.mvp * float4(v.pos, 1.0); o.uv = v.uv; return o;
+}
+fragment float4 lw_blur_fs(VOut i [[stage_in]], constant U& u [[buffer(0)]],
+                           texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 c = u.rect.xy + i.uv * u.rect.zw;
+    float3 sum = t.sample(s, c).rgb * 0.2270270270;
+    sum += t.sample(s, c + u.dir * 1.3846153846).rgb * 0.3162162162;
+    sum += t.sample(s, c - u.dir * 1.3846153846).rgb * 0.3162162162;
+    sum += t.sample(s, c + u.dir * 3.2307692308).rgb * 0.0702702703;
+    sum += t.sample(s, c - u.dir * 3.2307692308).rgb * 0.0702702703;
+    return float4(sum, 1.0);
+}
+// Bloom source: a four-tap box average (for downsampling) keeping only what is brighter than
+// the threshold `tp.x`, scaled by `tp.y`.
+fragment float4 lw_bright_fs(VOut i [[stage_in]], constant U& u [[buffer(0)]],
+                             texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    float2 c = u.rect.xy + i.uv * u.rect.zw;
+    float3 x = (t.sample(s, c + u.dir).rgb + t.sample(s, c - u.dir).rgb
+              + t.sample(s, c + float2(u.dir.x, -u.dir.y)).rgb
+              + t.sample(s, c + float2(-u.dir.x, u.dir.y)).rgb) * 0.25;
+    float b = max(max(x.r, x.g), x.b);
+    return float4(x * (max(b - u.tp.x, 0.0) / max(b, 1e-4)) * u.tp.y, 1.0);
+}
+}
+namespace particle {
+struct VIn { float2 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; float4 col [[attribute(2)]]; };
+struct VOut { float4 pos [[position]]; float2 uv; float4 col; };
+struct U { float4x4 mvp; };
+vertex VOut lw_particle_vs(VIn v [[stage_in]], constant U& u [[buffer(0)]]) {
+    VOut o;
+    o.pos = u.mvp * float4(v.pos, 0.0, 1.0);
+    o.uv = v.uv;
+    o.col = v.col;
+    return o;
+}
+fragment float4 lw_particle_fs(VOut i [[stage_in]], texture2d<float> t [[texture(0)]],
+                               sampler s [[sampler(0)]]) {
+    float4 c = t.sample(s, i.uv);
+    return float4(c.rgb * i.col.rgb, c.a * i.col.a);
+}
+// REFRACT particles (raindrops on glass): the sprite tints the frame behind it, shifted by the
+// sprite's normal map, scaled by the map's mask and the particle's alpha. The shift is measured
+// in the sprite's own size on screen, so a drop bends what lies within its own radius.
+// `u.nscale` maps the sprite's texcoords into the normal map's; `u.cell` is one sheet frame's
+// size in texcoords (1 1 without a sheet).
+struct RefractU { float2 nscale; float2 cell; };
+fragment float4 lw_particle_refract_fs(VOut i [[stage_in]], texture2d<float> t [[texture(0)]],
+                                       sampler s [[sampler(0)]],
+                                       texture2d<float> nm [[texture(1)]],
+                                       texture2d<float> frame [[texture(2)]],
+                                       constant RefractU& u [[buffer(0)]]) {
+    float4 c = t.sample(s, i.uv) * i.col;
+    // RGBA8 normal maps keep x in alpha, y in green and the refraction mask in red.
+    float4 n = nm.sample(s, i.uv * u.nscale);
+    float2 nxy = float2(n.a, n.g) * 2.0 - 1.0;
+    // Pixels per texcoord along the sprite's u and v axes: the inverse of the texcoord change
+    // per pixel. Times one frame's texcoord size, that is the sprite's extent on screen.
+    float2 dx = dfdx(i.uv), dy = dfdy(i.uv);
+    float det = dx.x * dy.y - dx.y * dy.x;
+    float2 off = float2(0.0);
+    if (abs(det) > 1e-12) {
+        float2 across = float2(dy.y, -dx.y) / det * u.cell.x;
+        float2 down = float2(-dy.x, dx.x) / det * u.cell.y;
+        off = (across * nxy.x - down * nxy.y) * 0.5 * n.r * i.col.a;
+    }
+    constexpr sampler fs(filter::linear, address::clamp_to_edge);
+    float2 size = float2(frame.get_width(), frame.get_height());
+    float3 behind = frame.sample(fs, (i.pos.xy + off) / size).rgb;
+    return float4(c.rgb * behind, c.a);
+}
+}
+"#

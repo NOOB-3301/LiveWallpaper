@@ -1,0 +1,83 @@
+/// Forgiving reads of parsed JSON: a missing key or a wrong type reads as null, zero or "".
+namespace pf.scene.json
+
+/// A copy of the value under `key`, null when there is none. Large lists are read with `get_view`.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+pub fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+pub fn text(v: std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? fallback.clone(), .None => fallback.clone() }
+}
+
+pub fn num(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) { .Some(x) => x.as_f64() ?? fallback, .None => fallback }
+}
+
+pub fn int(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) { .Some(x) => x.as_i64() ?? fallback, .None => fallback }
+}
+
+pub fn flag(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false }
+}
+
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Bool(b) => b
+        .Number(_) => (v.as_f64() ?? 0.0) != 0.0
+        .Str(s) => !s.is_empty() && s != "0" && s != "false"
+        _ => false
+    }
+}
+
+/// Appends the numbers of `1.0`, `"1 2 3"`, `"0.0, 1.0"`, `[1, 2, 3]` or `{"value": ..}`.
+pub fn push_floats(v: std.json.Value, mut out: Vec<f32>) {
+    match v {
+        .Null => {}
+        .Bool(b) => out.push(if b { 1.0 } else { 0.0 })
+        .Number(_) => out.push((v.as_f64() ?? 0.0).to_f32())
+        .Str(s) => scan_floats(s, mut out)
+        .List(items) => { for x in items.view_of() { push_floats(x, mut out) } }
+        .Object { .. } => { if v.get_view("value") is .Some(x) { push_floats(x, mut out) } }
+    }
+}
+
+pub fn scan_floats(s: str, mut out: Vec<f32>) {
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && gap(s.byte(i)) { i += 1 }
+        let from = i
+        while i < s.len() && !gap(s.byte(i)) { i += 1 }
+        if i > from {
+            if try { std.num.parse_f64(s[from..i])? } is .Ok(x) { out.push(x.to_f32()) }
+        }
+    }
+}
+
+priv fn gap(b: u8) -> bool { b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' }
+
+pub fn floats(v: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = []
+    push_floats(v, mut out)
+    out
+}
+
+pub fn first(v: std.json.Value, fallback: f32) -> f32 { floats(v).get(0) ?? fallback }
+
+pub fn vec2(v: std.json.Value, d: [f32; 2]) -> [f32; 2] {
+    let f = floats(v)
+    [f.get(0) ?? d[0], f.get(1) ?? d[1]]
+}
+
+pub fn vec3(v: std.json.Value, d: [f32; 3]) -> [f32; 3] {
+    let f = floats(v)
+    [f.get(0) ?? d[0], f.get(1) ?? d[1], f.get(2) ?? d[2]]
+}
+
+test "numbers come out of every shape a scene uses" {
+    assert floats(.Str("0.0, 1.0")) == [0.0, 1.0]
+    assert floats(.Str("0.05,0.00")) == [0.05, 0.0]
+    assert floats(std.json.Value.parse("[1, \"2 3\", {\"value\": 4}]")?) == [1.0, 2.0, 3.0, 4.0]
+    assert at(at(std.json.Value.parse("{}")?, "a"), "b").is_null()
+}

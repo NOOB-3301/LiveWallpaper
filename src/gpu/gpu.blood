@@ -1,0 +1,299 @@
+/// Device, textures, samplers, pipelines and the pool of intermediate render targets.
+namespace pf.gpu
+
+/// Vertex data sits here; uniform blocks are slot 0 in both stages.
+pub const VERTEX_SLOT: u64 = 16
+/// Position xyz, texcoord uv.
+pub const VERTEX_STRIDE: u64 = 20
+/// Position xy, texcoord uv, straight colour rgba.
+pub const PARTICLE_STRIDE: u64 = 32
+/// Colour math happens in gamma space, like the original engine, so nothing is tagged sRGB.
+pub const TARGET: u64 = BGRA8
+
+@derive(Copy, Eq)
+pub enum Blend { Normal, Translucent, Additive, Disabled }
+
+/// The renderer's own fragment programs.
+@derive(Copy, Eq)
+pub enum Own { Composite, Blur, Bright, Particle, Refract }
+
+@derive(Copy, Eq, Hash)
+priv struct Key { own: u8, blend: u8, samples: u8 }
+
+pub struct Gpu {
+    device: pf.mac.Id
+    queue: pf.mac.Id
+    /// Linear clamp, linear repeat, nearest clamp, nearest repeat.
+    samplers: [pf.mac.Id; 4]
+    priv lib: pf.mac.Id
+    priv pipes: Map<Key, pf.mac.Id>
+}
+
+priv fn bad(msg: str) -> pf.scene.Error { pf.scene.Error { msg: "metal: $msg" } }
+
+pub fn Gpu.open() -> Gpu needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let .Some(device) = Metal.default_device() else { fail bad("no device") }
+    let .Some(queue) = Metal.new_queue(device) else { fail bad("no command queue") }
+    let first = sampler(device, true, false)?
+    let samplers = [first, sampler(device, true, true)?, sampler(device, false, false)?, sampler(device, false, true)?]
+    Gpu { device, queue, samplers, lib: library(device, SHADERS)?, pipes: Map.new() }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { pf.mac.Objc } {
+    for p in g.pipes.values_view() { pf.mac.Objc.release(p) }
+    for s in g.samplers { pf.mac.Objc.release(s) }
+    pf.mac.Objc.release(g.lib)
+    pf.mac.Objc.release(g.queue)
+    pf.mac.Objc.release(g.device)
+}
+
+priv fn sampler(d: pf.mac.Id, linear: bool, wrap: bool) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let desc = pf.mac.Objc.make(pf.mac.class(c"MTLSamplerDescriptor"))
+    let filter: u64 = if linear { 1 } else { 0 }
+    let mode: u64 = if wrap { 2 } else { 0 }
+    Metal.set_min(desc, filter)
+    Metal.set_mag(desc, filter)
+    Metal.set_mip(desc, 2)
+    Metal.set_wrap_s(desc, mode)
+    Metal.set_wrap_t(desc, mode)
+    let s = Metal.new_sampler(d, desc)
+    pf.mac.Objc.release(desc)
+    let .Some(s) = s else { fail bad("no sampler") }
+    s
+}
+
+pub fn library(device: pf.mac.Id, src: str) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let options = pf.mac.Objc.make(pf.mac.class(c"MTLCompileOptions"))
+    // Fast math, like the original engine's driver compilers.
+    Metal.set_math(options, 2)
+    let text = pf.mac.string(src)
+    let err: u64 = 0
+    let lib = Metal.new_library(device, text, .Some(options), mut err)
+    pf.mac.Objc.release(text)
+    pf.mac.Objc.release(options)
+    let .Some(lib) = lib else { fail bad(reason(err)) }
+    lib
+}
+
+priv fn reason(err: u64) -> str needs { pf.mac.Objc } {
+    let .Some(e) = pf.mac.from_raw(err) else { return "unknown error" }
+    let all = pf.mac.text(pf.mac.Objc.message(e))
+    // A shader's first error says more than the warnings before it.
+    let at = all.find("error: ") ?? 0
+    all[at..].clone()
+}
+
+priv fn function(lib: pf.mac.Id, name: str) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let s = pf.mac.string(name)
+    let f = Metal.function(lib, s)
+    pf.mac.Objc.release(s)
+    let .Some(f) = f else { fail bad("missing function $name") }
+    f
+}
+
+/// One vertex attribute: how many floats, and where in the vertex.
+@derive(Copy)
+priv struct Attr { n: u64, offset: u64, whole: bool = false }
+
+priv fn pipeline(device: pf.mac.Id, vs: pf.mac.Id, fs: pf.mac.Id, attrs: Vec<Attr>, stride: u64, blend: Blend, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let layout = pf.mac.Objc.make(pf.mac.class(c"MTLVertexDescriptor"))
+    for i in 0..attrs.len() {
+        let a = Metal.at(Metal.attributes(layout), i)
+        Metal.set_format(a, (if attrs[i].whole { 35 } else { 27 }) + attrs[i].n)
+        Metal.set_offset(a, attrs[i].offset)
+        Metal.set_buffer_index(a, VERTEX_SLOT)
+    }
+    if !attrs.is_empty() { Metal.set_stride(Metal.at(Metal.layouts(layout), VERTEX_SLOT), stride) }
+    let desc = pf.mac.Objc.make(pf.mac.class(c"MTLRenderPipelineDescriptor"))
+    Metal.set_vertex(desc, vs)
+    Metal.set_fragment(desc, fs)
+    Metal.set_layout(desc, layout)
+    Metal.set_raster_samples(desc, std.num.max(samples, 1))
+    let color = Metal.at(Metal.colors(desc), 0)
+    Metal.set_pixel_format(color, TARGET)
+    if blend is .Translucent | .Additive {
+        Metal.set_blending(color, true)
+        Metal.set_src_rgb(color, 4)
+        Metal.set_dst_rgb(color, if blend is .Additive { 1 } else { 5 })
+        Metal.set_src_alpha(color, 1)
+        Metal.set_dst_alpha(color, 5)
+    }
+    let err: u64 = 0
+    let p = Metal.new_pipeline(device, desc, mut err)
+    pf.mac.Objc.release(desc)
+    pf.mac.Objc.release(layout)
+    let .Some(p) = p else { fail bad(reason(err)) }
+    p
+}
+
+/// The pipeline of a translated scene shader; the caller owns it.
+pub fn Gpu.program(g: Gpu, m: pf.scene.shader.Msl, blend: Blend, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let lib = library(g.device, m.text)?
+    defer pf.mac.Objc.release(lib)
+    let vs = function(lib, "lw_vs")?
+    defer pf.mac.Objc.release(vs)
+    let fs = function(lib, "lw_fs")?
+    defer pf.mac.Objc.release(fs)
+    // Positions read xyz, everything else uv; Metal fills a longer input with 0, 0, 0, 1.
+    let attrs = [if a.name.starts_with("a_Position") { Attr { n: 3, offset: 0 } } else if a.ty.k is .Uint { Attr { n: a.ty.n, offset: 0, whole: true } } else { Attr { n: 2, offset: 12 } } for a in m.attributes]
+    pipeline(g.device, vs, fs, attrs, VERTEX_STRIDE, blend, samples)?
+}
+
+/// One of our own pipelines, made on first use and kept.
+pub fn Gpu.own(mut g: Gpu, own: Own, blend: Blend, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let (kind, vs, fs): (u8, str, str) = match own {
+        .Composite => (0, "composite::lw_composite_vs", "composite::lw_composite_fs")
+        .Blur => (1, "blur::lw_blur_vs", "blur::lw_blur_fs")
+        .Bright => (2, "blur::lw_blur_vs", "blur::lw_bright_fs")
+        .Particle => (3, "particle::lw_particle_vs", "particle::lw_particle_fs")
+        .Refract => (4, "particle::lw_particle_vs", "particle::lw_particle_refract_fs")
+    }
+    let key = Key { own: kind, blend: match blend { .Normal | .Disabled => 0, .Translucent => 1, .Additive => 2 }, samples: samples.to_u8() }
+    if g.pipes.lookup(key) is .Some(p) { return p }
+    let v = function(g.lib, vs)?
+    defer pf.mac.Objc.release(v)
+    let f = function(g.lib, fs)?
+    defer pf.mac.Objc.release(f)
+    let p = if kind >= 3 {
+        pipeline(g.device, v, f, [Attr { n: 2, offset: 0 }, Attr { n: 2, offset: 8 }, Attr { n: 4, offset: 16 }], PARTICLE_STRIDE, blend, samples)?
+    } else {
+        pipeline(g.device, v, f, [Attr { n: 3, offset: 0 }, Attr { n: 2, offset: 12 }], VERTEX_STRIDE, blend, samples)?
+    }
+    g.pipes.insert(key, p)
+    p
+}
+
+// Textures.
+
+priv fn describe(format: u64, w: u64, h: u64, usage: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } {
+    let d = Metal.texture_2d(pf.mac.class(c"MTLTextureDescriptor"), format, std.num.max(w, 1), std.num.max(h, 1), false)
+    Metal.set_usage(d, usage)
+    d
+}
+
+priv fn Gpu.texture(g: Gpu, desc: pf.mac.Id) -> pf.mac.Id needs { Metal } fails { pf.scene.Error } {
+    let .Some(t) = Metal.new_texture(g.device, desc) else { fail bad("out of texture memory") }
+    t
+}
+
+/// Uploads one image. With `color`, a one- or two-channel texture reads as grey (and alpha): that
+/// is what such a file holds when it is drawn as a picture. Masks and flow maps stay raw.
+pub fn Gpu.upload(g: Gpu, t: pf.scene.tex.Tex, image: u64, color: bool) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let .Some(mips) = t.images.get_view(image) else { fail bad("no such texture image") }
+    let (w, h) = (std.num.max(mips[0].w, 1), std.num.max(mips[0].h, 1))
+    let format = match t.format { .Rgba8 => RGBA8, .Rg8 => RG8, .R8 => R8, .Bc1 => 130, .Bc2 => 132, .Bc3 => 134 }
+    // Some files carry a chain that stops halving properly; it ends there.
+    let levels: u64 = 1
+    while levels < mips.len() && mips[levels].w == std.num.max(w >> levels, 1) && mips[levels].h == std.num.max(h >> levels, 1) { levels += 1 }
+    let d = describe(format, w, h, 1)
+    Metal.set_mips(d, levels)
+    if color && (t.format is .R8 | .Rg8) { Metal.set_swizzle(d, Swizzle { r: 2, g: 2, b: 2, a: if t.format is .R8 { 1 } else { 3 } }) }
+    let out = g.texture(d)?
+    for i in 0..levels {
+        let (mw, mh) = (std.num.max(mips[i].w, 1), std.num.max(mips[i].h, 1))
+        if mips[i].data.len() >= t.format.bytes(mw, mh) { Metal.write(out, Region { w: mw, h: mh }, i, mips[i].data, t.format.row_bytes(mw)) }
+    }
+    out
+}
+
+pub fn Gpu.solid(g: Gpu, rgba: [u8; 4]) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let t = g.texture(describe(RGBA8, 1, 1, 1))?
+    Metal.write(t, Region { w: 1, h: 1 }, 0, rgba, 4)
+    t
+}
+
+/// A texture the CPU fills row by row, such as a video frame or a line of text; starts clear.
+pub fn Gpu.canvas(g: Gpu, format: u64, w: u64, h: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let t = g.texture(describe(format, w, h, 1))?
+    let row: Vec<u8> = Vec.filled(std.num.max(w, 1) * 4, 0)
+    for y in 0..std.num.max(h, 1) { Metal.write(t, Region { y, w: std.num.max(w, 1), h: 1 }, 0, row, row.len()) }
+    t
+}
+
+pub fn Gpu.target(g: Gpu, w: u64, h: u64, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let d = describe(TARGET, w, h, if samples > 1 { 4 } else { 5 })
+    Metal.set_storage(d, 2)
+    if samples > 1 { Metal.set_type(d, 4); Metal.set_samples(d, samples) }
+    g.texture(d)?
+}
+
+/// A render target the CPU can read back, for pictures and recordings.
+pub fn Gpu.readable(g: Gpu, w: u64, h: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } { g.texture(describe(TARGET, w, h, 5))? }
+
+/// Intermediate render targets, kept between frames: making a texture costs far more than a draw.
+/// One that no frame asked for in a while is let go.
+pub struct Pool { priv free: Vec<Spare> = [], priv frame: u64 = 0 }
+
+@derive(Copy)
+priv struct Spare { t: pf.mac.Id, w: u64, h: u64, seen: u64 }
+
+/// A target from the pool; hand it back with `give` once its last use is encoded.
+@derive(Copy)
+pub struct Target { t: pf.mac.Id, w: u64, h: u64 }
+
+const KEEP_FRAMES: u64 = 120
+
+pub fn Pool.take(mut p: Pool, g: Gpu, w: u64, h: u64) -> Target needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let (w, h) = (std.num.max(w, 1), std.num.max(h, 1))
+    if (p.free.find_index { s => s.w == w && s.h == h }) is .Some(i) {
+        let s = p.free[i]
+        let _ = try p.free.swap_remove(i)
+        return Target { t: s.t, w, h }
+    }
+    Target { t: g.target(w, h, 1)?, w, h }
+}
+
+pub fn Pool.give(mut p: Pool, t: Target) { p.free.push(Spare { t: t.t, w: t.w, h: t.h, seen: p.frame }) }
+
+pub fn Pool.end_frame(mut p: Pool) needs { pf.mac.Objc } {
+    p.frame += 1
+    let i: u64 = 0
+    while i < p.free.len() {
+        if p.free[i].seen + KEEP_FRAMES < p.frame {
+            pf.mac.Objc.release(p.free[i].t)
+            let _ = try p.free.swap_remove(i)
+        } else { i += 1 }
+    }
+}
+
+pub fn Pool.clear(mut p: Pool) needs { pf.mac.Objc } {
+    for s in p.free { pf.mac.Objc.release(s.t) }
+    p.free = []
+}
+
+// Encoding.
+
+/// Begins a pass on `target`, cleared to `clear` or keeping what is there.
+pub fn begin(cb: pf.mac.Id, target: pf.mac.Id, msaa: Option<pf.mac.Id>, clear: Option<Color>) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let rp = Metal.pass(pf.mac.class(c"MTLRenderPassDescriptor"))
+    let a = Metal.at(Metal.colors(rp), 0)
+    match msaa {
+        .Some(ms) => {
+            Metal.set_target(a, ms)
+            Metal.set_resolve(a, target)
+            // Kept, because layers with effects split the scene into several passes.
+            Metal.set_store(a, 3)
+        }
+        .None => { Metal.set_target(a, target); Metal.set_store(a, 1) }
+    }
+    match clear {
+        .Some(c) => { Metal.set_load(a, 2); Metal.set_clear(a, c) }
+        .None => Metal.set_load(a, 1)
+    }
+    let .Some(e) = Metal.encoder(cb, rp) else { fail bad("no render encoder") }
+    e
+}
+
+/// Small per-draw data travels with the command; Metal takes at most 4 KB that way.
+pub fn Gpu.uniforms(g: Gpu, enc: pf.mac.Id, vertex: bool, data: [u8]) needs { Metal, pf.mac.Objc } {
+    if data.len() == 0 { return }
+    if data.len() <= 4096 {
+        if vertex { Metal.vertex_bytes(enc, data, 0) } else { Metal.fragment_bytes(enc, data, 0) }
+        return
+    }
+    if Metal.new_buffer(g.device, data, 0) is .Some(b) {
+        if vertex { Metal.vertex_buffer(enc, b, 0, 0) } else { Metal.fragment_buffer(enc, b, 0, 0) }
+        // The command buffer holds on to it from here.
+        pf.mac.Objc.release(b)
+    }
+}

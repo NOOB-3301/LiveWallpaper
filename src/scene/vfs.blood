@@ -1,0 +1,151 @@
+/// File lookup across a scene package, its unpacked folder and the shared Wallpaper Engine assets.
+namespace pf.scene
+
+/// What went wrong while loading, ready to show.
+@derive(Show, Eq)
+pub struct Error { msg: str }
+
+@derive(Copy)
+priv struct Span { at: u64, len: u64 }
+
+/// `.pkg`: `str version, u32 count, count * (str name, u32 offset, u32 size)`, then the data.
+/// Only the table stays in memory; each read maps the file, so an entry is lent, never copied.
+pub struct Pkg {
+    path: str
+    entries: Map<str, Span>
+}
+
+pub fn Pkg.open(path: str) -> Pkg needs { std.sys.Fs } fails { Error } {
+    let table = mapped(path) { d => try { entry_table(d)? } }
+    match move table {
+        .None => { fail Error { msg: "cannot read $path" } }
+        .Some(.Err(e)) => { fail e }
+        .Some(.Ok(entries)) => Pkg { path: path.clone(), entries }
+    }
+}
+
+/// Lends the bytes of a whole file to `f`; `.None` when it cannot be read.
+pub fn mapped<R>(path: str, f: [u8] -> R from { f }) -> Option<R> needs { std.sys.Fs } { mapped_part(path, .None, f) }
+
+priv fn mapped_part<R>(path: str, part: Option<Span>, f: [u8] -> R from { f }) -> Option<R> needs { std.sys.Fs } {
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => { return .None } }
+    let s = part ?? Span { at: 0, len: m.view_of().len() }
+    // The file may have been replaced by a shorter one since its table was read.
+    if s.at + s.len > m.view_of().len() { m.close() catch { std.os.Errno { .. } => {} }; return .None }
+    let r = f(m.view_of()[s.at..s.at + s.len])
+    m.close() catch { std.os.Errno { .. } => {} }
+    .Some(r)
+}
+
+priv fn entry_table(d: [u8]) -> Map<str, Span> fails { Error } {
+    let r = Reader {}
+    let version = r.string(d)?
+    if !version.starts_with("PKGV") { fail Error { msg: "not a scene package ($version)" } }
+    let count = r.u32(d)?
+    if count > 100_000 { fail Error { msg: "package entry count is out of range" } }
+    let raw: Vec<(str, Span)> = []
+    for _i in 0..count {
+        let name = r.string(d)?
+        let at = r.u32(d)?.to_u64()
+        raw.push((name, Span { at, len: r.u32(d)?.to_u64() }))
+    }
+    let base = r.pos
+    let entries: Map<str, Span> = Map.new()
+    for e in raw {
+        if base + e.1.at + e.1.len > d.len() { fail Error { msg: "package entry ${e.0} is out of bounds" } }
+        // Later duplicates win, like the editor's own loader.
+        entries.insert(std.text.ascii_lower_str(e.0), Span { at: base + e.1.at, len: e.1.len })
+    }
+    entries
+}
+
+/// A cursor over little-endian bytes; the bytes are passed in so that it borrows nothing.
+@derive(Copy)
+pub struct Reader { pos: u64 = 0 }
+
+pub fn Reader.bytes(mut r: Reader, d: [u8], n: u64) -> [u8] from { d } fails { Error } {
+    if n > d.len() || r.pos > d.len() - n { fail Error { msg: "file is truncated" } }
+    let from = r.pos
+    r.pos += n
+    d[from..from + n]
+}
+pub fn Reader.u32(mut r: Reader, d: [u8]) -> u32 fails { Error } {
+    let b = r.bytes(d, 4)?
+    b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24
+}
+pub fn Reader.i32(mut r: Reader, d: [u8]) -> i32 fails { Error } { r.u32(d)?.to_i32() }
+pub fn Reader.f32(mut r: Reader, d: [u8]) -> f32 fails { Error } { std.f32.from_bits(r.u32(d)?) }
+pub fn Reader.string(mut r: Reader, d: [u8]) -> str fails { Error } {
+    let n = r.u32(d)?.to_u64()
+    std.text.from_utf8_lossy(r.bytes(d, n)?)
+}
+pub fn Reader.cstring(mut r: Reader, d: [u8]) -> str fails { Error } {
+    let from = r.pos
+    let end = std.num.min(d.len(), from + 64)
+    let i = from
+    while i < end && d[i] != 0 { i += 1 }
+    if i >= end { fail Error { msg: "unterminated string" } }
+    r.pos = i + 1
+    std.text.from_utf8_lossy(d[from..i])
+}
+
+/// Lookup order: the package, the scene folder, then the shared assets folder.
+pub struct Vfs {
+    pkg: Option<Pkg>
+    roots: Vec<str>
+}
+
+/// `path` is a `scene.pkg` file or an unpacked scene folder; `assets` may be "".
+pub fn Vfs.open(path: str, assets: str) -> Vfs needs { std.sys.Fs } fails { Error } {
+    let roots: Vec<str> = []
+    let pkg: Option<Pkg> = .None
+    if path.ends_with(".pkg") {
+        roots.push(std.path.parent(path) ?? ".")
+        pkg = .Some(Pkg.open(path)?)
+    } else if path.ends_with(".json") {
+        roots.push(std.path.parent(path) ?? ".")
+    } else {
+        roots.push(path.clone())
+    }
+    if !assets.is_empty() { roots.push(assets.clone()) }
+    Vfs { pkg, roots }
+}
+
+/// Lends the file's bytes to `f`; `.None` when no place has it.
+pub fn Vfs.with<R>(v: Vfs, name: str, f: [u8] -> R from { f }) -> Option<R> needs { std.sys.Fs } {
+    let name = if name.starts_with("/") { name[1..].clone() } else { name.clone() }
+    if v.pkg is .Some(p) {
+        if p.entries.get_view(std.text.ascii_lower_str(name)) is .Some(e) {
+            return mapped_part(p.path, .Some(Span { at: e.at, len: e.len }), f)
+        }
+    }
+    // Names come from the scene, so one that climbs out of its folder is refused.
+    if name.is_empty() || name.split("/").contains("..") { return .None }
+    for root in v.roots {
+        let path = std.path.join(root, name)
+        if std.sys.Fs.exists(path) ?? false { return mapped(path, f) }
+    }
+    .None
+}
+
+pub fn Vfs.text(v: Vfs, name: str) -> Option<str> needs { std.sys.Fs } { v.with(name) { d => std.text.from_utf8_lossy(d) } }
+
+pub fn Vfs.json(v: Vfs, name: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let parsed = v.with(name) { d => try { std.json.Value.parse_bytes(if d.len() >= 3 && d[0] == 0xEF { d[3..] } else { d })? } }
+    match move parsed {
+        .None => { fail Error { msg: "missing file: $name" } }
+        .Some(.Err(_)) => { fail Error { msg: "bad file: $name is not JSON" } }
+        .Some(.Ok(x)) => x
+    }
+}
+
+test "the entry table is bounds-checked and later duplicates win" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(8); b.push_str("PKGV0001"); b.push_u32_le(2)
+    b.push_u32_le(5); b.push_str("A.txt"); b.push_u32_le(0); b.push_u32_le(1)
+    b.push_u32_le(5); b.push_str("a.TXT"); b.push_u32_le(1); b.push_u32_le(2)
+    b.push_str("xyz")
+    let t = entry_table(b.view_of())?
+    assert t.len() == 1 && (t.lookup("a.txt") ?? Span { at: 0, len: 0 }).len == 2
+    assert (try { entry_table(b.view_of()[0..b.len() - 1])? }) is .Err(_)
+}

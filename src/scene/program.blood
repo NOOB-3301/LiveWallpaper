@@ -1,0 +1,113 @@
+/// A scene shader from its files: includes, the notes in its comments, and the combos it is built with.
+namespace pf.scene.shader
+
+/// The two stages with includes in place, and what their comments say.
+pub struct Source {
+    vert: str
+    frag: str
+    defaults: Map<str, i64>
+    /// `{"material": key, "default": v, ..}` after a uniform, by its name; textures by index.
+    uniforms: Map<str, std.json.Value>
+    textures: Map<u64, std.json.Value>
+}
+
+pub fn Source.load(v: pf.scene.Vfs, name: str) -> Source needs { std.sys.Fs } fails { pf.scene.Error } {
+    let s = Source { vert: stage(v, "shaders/$name.vert")?, frag: stage(v, "shaders/$name.frag")?, defaults: Map.new(), uniforms: Map.new(), textures: Map.new() }
+    let both = "${s.vert}\n${s.frag}"
+    for line in both.lines() { s.note(line.trim()) }
+    s
+}
+
+priv fn stage(v: pf.scene.Vfs, path: str) -> str needs { std.sys.Fs } fails { pf.scene.Error } {
+    let .Some(text) = v.text(path) else { fail pf.scene.Error { msg: "missing file: $path" } }
+    let out = ""
+    include(v, text, 0, mut out)
+    out
+}
+
+priv fn include(v: pf.scene.Vfs, text: str, depth: u64, mut out: str) needs { std.sys.Fs } {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("#include") {
+            let file = t[8..].clone().replace("\"", "").replace("<", "").replace(">", "")
+            if depth < 8 && v.text("shaders/${file.trim()}") is .Some(more) { include(v, more, depth + 1, mut out) }
+        } else { out.push(line) }
+        out.push("\n")
+    }
+}
+
+/// Reads `// [COMBO] {..}` and `uniform T name; // {..}`.
+priv fn Source.note(mut s: Source, line: str) {
+    let slash = line.find("//") ?? { return }
+    let json = line[slash + 2..].trim()
+    if json.starts_with("[COMBO]") {
+        let v = std.json.Value.parse(json[7..].trim()) ?? { return }
+        let name = pf.scene.json.text(v, "combo", "")
+        if !name.is_empty() { s.defaults.insert(name, pf.scene.json.int(v, "default", 0)) }
+        return
+    }
+    if !line.starts_with("uniform ") || !json.starts_with("{") { return }
+    let v = std.json.Value.parse(json) ?? { return }
+    let toks: Vec<Tok> = []
+    lex(line[0..slash], mut toks)
+    // `uniform vec4 name[N];`: the last name outside brackets.
+    let name = ""
+    for t in toks { if t.s == "[" || t.s == ";" { break }; if t.k == .Word { name = t.s.clone() } }
+    if name.is_empty() { return }
+    match texture_index(name) { .Some(i) => s.textures.insert(i, v), .None => s.uniforms.insert(name, v) }
+}
+
+/// Translates with the given combo values; the rest keep their defaults.
+pub fn Source.build(s: Source, combos: Map<str, i64>) -> Msl fails { pf.scene.Error } {
+    translate(s.tokens(s.vert, combos), s.tokens(s.frag, combos))?
+}
+
+priv fn Source.tokens(s: Source, text: str, combos: Map<str, i64>) -> Vec<Tok> {
+    let m = Macros.new()
+    // Metal shares Direct3D's texture and clip-space orientation, so take the HLSL branches. The
+    // engine counts a puppet's blend rows per scene; one row is enough for what we draw.
+    m.define_int("HLSL", 1)
+    m.define_int("BLENDROWCOUNT", 1)
+    for i in 0u64..10 { m.define_int("TEX${i}FORMAT", 0) }
+    s.defaults.for_each { k, v => m.define_int(k, v) }
+    combos.for_each { k, v => m.define_int(k, v) }
+    preprocess(text, mut m) { name => if name == "LightingV1" { LIGHTING } else { "" } }
+}
+
+/// Our own version of the engine's `LightingV1` chunk, which it has only as a binary blob. The
+/// interface is the one the engine's asset shaders use. It adds the direct light of the scene's
+/// point lights; the ambient term belongs to the shader.
+const LIGHTING: str = r#"#if LIGHTS_POINT
+uniform vec4 g_LPoint_Origin[LIGHTS_POINT];
+uniform vec4 g_LPoint_Color[LIGHTS_POINT];
+#endif
+vec3 lw_point_light(vec3 normal, vec3 direction, vec3 viewDir, vec3 albedo, vec3 radiance, vec3 f0, vec3 specularTint, float roughness, float metallic) {
+    vec3 halfDir = normalize(direction + viewDir);
+    float ndl = max(dot(normal, direction), 0.0);
+    float ndv = max(dot(normal, viewDir), 0.0);
+    float ndh = max(dot(normal, halfDir), 0.0);
+    float vdh = max(dot(viewDir, halfDir), 0.0);
+    float alpha = roughness * roughness;
+    float d = ndh * ndh * (alpha * alpha - 1.0) + 1.0;
+    float distribution = alpha * alpha / max(3.14159265359 * d * d, 0.0001);
+    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    float geometry = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
+    vec3 fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - vdh, 5.0);
+    vec3 specular = distribution * geometry * fresnel * specularTint / max(4.0 * ndl * ndv, 0.0001);
+    vec3 diffuse = (vec3(1.0) - fresnel) * (1.0 - metallic) * albedo / 3.14159265359;
+    return (diffuse + specular) * radiance * ndl;
+}
+vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, vec3 specularTint, vec3 f0, float roughness, float metallic) {
+    vec3 light = vec3(0.0);
+#if LIGHTS_POINT
+    for (int i = 0; i < LIGHTS_POINT; ++i) {
+        vec3 delta = g_LPoint_Origin[i].xyz - worldPos;
+        float distance = length(delta);
+        vec3 direction = delta / max(distance, 0.0001);
+        vec3 radiance = g_LPoint_Color[i].rgb / max(distance * distance, 0.0001);
+        light += lw_point_light(normal, direction, viewVector, color, radiance, f0, specularTint, roughness, metallic);
+    }
+#endif
+    return light;
+}
+"#

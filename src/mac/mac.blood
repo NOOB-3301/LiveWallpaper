@@ -1,0 +1,75 @@
+/// The macOS calls everything else is built on: objects, strings, and what they need to stay alive.
+/// Selectors are typed here once, so a wrong argument is a compile error and not a crash.
+namespace pf.mac
+
+/// An Objective-C object or class. Objects from `new..`, `alloc` and `copy` are ours to `release`;
+/// any other lives until the surrounding autorelease pool ends, unless `retain`ed.
+@repr(transparent) @derive(Copy, Eq)
+pub struct Id { priv raw: u64 }
+
+/// The object behind a raw pointer some call wrote, `.None` for nil.
+pub fn from_raw(raw: u64) -> Option<Id> { if raw == 0 { .None } else { .Some(Id { raw }) } }
+pub fn Id.raw_value(o: Id) -> u64 { o.raw }
+
+@derive(Copy) @repr(C) pub struct Size { w: f64, h: f64 }
+@derive(Copy) @repr(C) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+pub shareable extern service Objc {
+    fn class_named(name: std.ffi.CStr) -> Option<Id> = "objc_getClass"
+    fn retain(o: Id) -> Id = "objc_retain"
+    fn release(o: Id) = "objc_release"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    @objc("new") fn make(class: Id) -> Id;
+    @objc("alloc") fn alloc(class: Id) -> Id;
+    @objc("init") fn init(o: Id) -> Id;
+    @objc("initWithBytes:length:encoding:") fn init_text(o: Id, bytes: [u8], encoding: u64) -> Option<Id>;
+    @objc("UTF8String") fn utf8(o: Id) -> Option<std.ffi.CStr>;
+    @objc("localizedDescription") fn message(e: Id) -> Id;
+    @objc("fileURLWithPath:") fn file_url(class: Id, path: Id) -> Id;
+    @objc("count") fn count(o: Id) -> u64;
+    @objc("objectAtIndex:") fn item(o: Id, i: u64) -> Id;
+    @objc("objectForKey:") fn value(o: Id, key: Id) -> Option<Id>;
+    @objc("setObject:forKey:") fn put(o: Id, value: Id, key: Id);
+    @objc("addObject:") fn add(o: Id, value: Id);
+    @objc("numberWithDouble:") fn number(class: Id, v: f64) -> Id;
+    @objc("numberWithInteger:") fn integer(class: Id, v: i64) -> Id;
+    @objc("numberWithBool:") fn boolean(class: Id, v: bool) -> Id;
+    @objc("doubleValue") fn double(o: Id) -> f64;
+}
+
+/// A class that is part of the system; a missing one is a programming error.
+pub fn class(name: std.ffi.CStr) -> Id needs { Objc } {
+    let .Some(c) = Objc.class_named(name) else { assert false; return class(name) }
+    c
+}
+
+/// An `NSString` of ours.
+pub fn string(s: str) -> Id needs { Objc } {
+    let cls = class(c"NSString")
+    let .Some(o) = Objc.init_text(Objc.alloc(cls), std.bytes.of_str(s), 4) else { return Objc.make(cls) }
+    o
+}
+
+/// The text of an `NSString`.
+pub fn text(s: Id) -> str needs { Objc } {
+    match Objc.utf8(s) { .Some(c) => c.to_str() ?? "", .None => "" }
+}
+
+/// Runs `f` and frees what the system handed out meanwhile.
+pub fn pooled<R>(f: () -> R from { f }) -> R needs { Objc } {
+    let p = Objc.pool_push()
+    let r = f()
+    Objc.pool_pop(p)
+    r
+}
+
+test "text survives the trip through NSString" {
+    provide { Objc } {
+        pooled() {
+            let s = string("Grüße 🎞")
+            assert text(s) == "Grüße 🎞"
+            Objc.release(s)
+        }
+    }
+}
