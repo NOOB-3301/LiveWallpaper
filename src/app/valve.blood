@@ -1,0 +1,438 @@
+/// The jobs that need Valve's SteamCMD, on a thread of their own and one after the other, since two copies
+/// of it must never run together: installing it, signing in, asking what the account owns, fetching Wallpaper
+/// Engine's shared files, and downloads.
+namespace pf.app
+
+priv const INSTALLER: str = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_osx.tar.gz"
+
+@derive(Eq)
+pub enum Tool { Unknown, Missing, Installing { what: str, part: Option<f64> }, Rosetta, Ready { path: str, ours: bool }, Failed { title: str, message: str } }
+@derive(Eq)
+pub enum Owned { Unknown, Checking, Yes, No, Unsure { why: str } }
+@derive(Copy, Eq)
+pub struct Depot { id: u64, bytes: u64, unpacked: u64 }
+@derive(Eq)
+pub enum Shared { Unknown, Missing, Looking, Offer { depot: Depot }, Fetching { part: Option<f64> }, Ready, Failed { why: str } }
+@derive(Eq)
+pub enum Load { Waiting, SigningIn, Loading { part: Option<f64> }, Importing, Done, Failed { why: Oops } }
+
+pub enum Chore {
+    /// Looks for the tool: ours, or the one at `custom` or in the usual places.
+    Look { custom: str, user: str }
+    Install, Rosetta
+    SignIn { path: str, user: str, password: str }
+    SignOut { path: str }
+    Owns { path: str, user: str }
+    FindShared { path: str, user: str }
+    FetchShared { path: str, user: str, depot: Depot }
+    Download { path: str, user: str, find: Find }
+}
+
+pub enum Told {
+    Tool { state: Tool }
+    /// Whether a login is stored for the user.
+    Account { known: bool }
+    Step { step: Step }
+    Login { result: Login }
+    Owned { state: Owned }
+    Shared { state: Shared }
+    Load { id: str, state: Load }
+    Got { id: str, item: pf.core.Item }
+    /// Something that went wrong with a chore of the setup.
+    Trouble { title: str, message: str }
+    /// The thread waits for the next chore.
+    Idle
+}
+
+/// Works until `chores` closes.
+pub fn toil(chores: std.sync.Channel<Chore>, codes: std.sync.Channel<Vec<u8>>, cancel: std.sync.Atomic<bool>, say: (move Told) -> ())
+    needs { std.sys.Host, std.os.Libc, pty.PtySys, Term, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
+    loop {
+        let .Ok(c) = try { chores.recv()? } else { return }
+        cancel.store(false, .Release)
+        match c {
+            .Look { custom, user } => look(custom, user, say)
+            .Install => {
+                let state = install(cancel, say)
+                if state is .Failed { .. } || state is .Missing { let _ = try { std.sys.Fs.remove_tree(tools_folder())? } }
+                say(.Tool { state })
+            }
+            .Rosetta => {
+                let (ok, text) = capture("/usr/bin/osascript", ["-e", "do shell script \"softwareupdate --install-rosetta --agree-to-license\" with administrator privileges"], 900)
+                if ok { say(.Tool { state: inspect(own_or_found("")) }) } else {
+                    // -128 is somebody pressing Cancel.
+                    if !text.contains("-128") { say(.Trouble { title: "Rosetta didn’t install", message: "Check your internet connection and try again. If this Mac has only standard accounts, ask an administrator to install Rosetta." }) }
+                    say(.Tool { state: .Rosetta })
+                }
+            }
+            .SignIn { path, user, password } => {
+                let r = sign_in(path, user, password, codes, cancel) { s => say(.Step { step: s.clone() }) }
+                if r is .Rosetta { say(.Tool { state: .Rosetta }) }
+                say(.Login { result: r })
+            }
+            .SignOut { path } => {
+                let _ = try { run_tool(path, ["+@NoPromptForPassword", "1", "+logout", "+quit"], Limits { idle: 5.0, updating: 5.0, hard: 10.0 }, cancel, false, { _ => false })? }
+                let _ = try { std.sys.Fs.remove_tree(steam_home())? }
+                say(.Account { known: false })
+                if path != own_tool() { say(.Trouble { title: "Steam sign-in failed", message: "Steam’s tool keeps its login in Steam’s normal folder. To remove it completely, sign out in the Steam app." }) }
+            }
+            .Owns { path, user } => {
+                say(.Owned { state: .Checking })
+                let seen = false
+                let listed = false
+                let bad = signed_in_run(path, ["+@NoPromptForPassword", "1", "+login", user, "+licenses_print", "+quit"], cancel, say) { l =>
+                    if whole_word(l, STEAM_APP) { seen = true }
+                    if l.contains("License packageID") { listed = true }
+                }
+                let state: Owned = if seen { .Yes } else if bad is .Some(b) { b } else if listed { .No } else { .Unsure { why: "Steam didn’t list your games. You can still try a download." } }
+                say(.Owned { state })
+            }
+            .FindShared { path, user } => {
+                say(.Shared { state: .Looking })
+                let text = ""
+                let bad = signed_in_run(path, ["+@NoPromptForPassword", "1", "+login", user, "+app_info_update", "1", "+app_info_print", STEAM_APP, "+quit"], cancel, say) { l => text.push(l); text.push("\n") }
+                let state: Shared = if bad is .Some(_) { .Failed { why: "Steam didn’t answer. Try again." } } else if shared_depot(text) is .Some(d) { .Offer { depot: d } }
+                    else { .Failed { why: "PaperFlow couldn’t find Wallpaper Engine’s shared files on Steam. Scenes that need them will show their preview only." } }
+                say(.Shared { state })
+            }
+            .FetchShared { path, user, depot } => { let state = fetch_shared(path, user, depot, cancel, say); say(.Shared { state }) }
+            .Download { path, user, find } => match download(path, user, find, cancel, say) {
+                .Ok(item) => { say(.Load { id: find.id.clone(), state: .Done }); say(.Got { id: find.id.clone(), item }) }
+                .Err(why) => {
+                    if why == .SignIn { say(.Account { known: false }) }
+                    if why == .NotOwned { say(.Owned { state: .No }) }
+                    if why == .NoRosetta { say(.Tool { state: .Rosetta }) }
+                    say(.Load { id: find.id.clone(), state: .Failed { why } })
+                }
+            }
+        }
+        say(.Idle)
+    }
+}
+
+// ---- the tool --------------------------------------------------------------------------------------------
+
+/// Runs a system tool and gives whether it liked it and what it printed.
+priv fn capture(program: str, args: [str], seconds: u64) -> (bool, str) needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c.stdout = .Capture
+    c.stderr = .MergeStdout
+    std.sys.timeout(mut c, seconds * 1000000000)
+    match try { std.sys.Process.run_status(c)? } { .Ok(o) => (o.status is .Code { code: 0 }, o.stdout.clone()), .Err(_) => (false, "") }
+}
+
+priv fn runs(path: str) -> bool needs { std.sys.Fs } { match try { std.sys.Fs.stat(path)? } { .Ok(s) => s.kind is .File && s.mode & 0o111 != 0, .Err(_) => false } }
+
+priv fn own_or_found(custom: str) -> str needs { std.sys.Fs, pf.core.Where } {
+    if runs(own_tool()) { return own_tool() }
+    let home = pf.core.Where.home()
+    let places: Vec<str> = [custom.replace("~/", "$home/"), "/opt/homebrew/bin/steamcmd", "/usr/local/bin/steamcmd"]
+    for root in ["/opt/homebrew", "/usr/local"] { let v = names("$root/Caskroom/steamcmd"); for i in 0..v.len() { places.push("$root/Caskroom/steamcmd/${v[v.len() - 1 - i]}/MacOS/steamcmd.sh") } }
+    places.push("$home/steamcmd/steamcmd.sh")
+    places.push("$home/Steam/steamcmd.sh")
+    // The script looks for its program next to itself, so a link to it is followed.
+    for p in places { if !p.is_empty() && runs(p) { return std.sys.Fs.resolve(p) ?? p.clone() } }
+    ""
+}
+
+/// Whether the tool at `path` can run on this Mac.
+priv fn inspect(path: str) -> Tool needs { std.sys.Fs, std.sys.Process, pf.core.Where } {
+    if path.is_empty() { return .Missing }
+    let folder = path[0..path.rfind("/") ?? 0].clone()
+    for p in ["$folder/steamcmd", "$folder/Steam.AppBundle/Steam/Contents/MacOS/steamcmd"] {
+        if !runs(p) { continue }
+        let (ok, kinds) = capture("/usr/bin/lipo", ["-archs", p.clone()], 20)
+        let (silicon, answer) = capture("/usr/sbin/sysctl", ["-n", "hw.optional.arm64"], 20)
+        if ok && !kinds.contains("arm64") && silicon && answer.trim() == "1" {
+            let (works, _) = capture("/usr/bin/arch", ["-x86_64", "/usr/bin/true"], 20)
+            if !works { return .Rosetta }
+        }
+        break
+    }
+    .Ready { ours: path == own_tool(), path: path.clone() }
+}
+
+priv fn look(custom: str, user: str, say: (move Told) -> ()) needs { std.sys.Fs, std.sys.Process, pf.core.Where } {
+    let path = own_or_found(custom)
+    say(.Tool { state: inspect(path) })
+    say(.Account { known: !path.is_empty() && !user.is_empty() && stored(path, user) })
+    say(.Shared { state: if names(pf.core.assets()).is_empty() { .Missing } else { .Ready } })
+}
+
+/// SteamCMD writes the names of its logins into this file. Ours may still use the normal folder.
+priv fn stored(path: str, user: str) -> bool needs { std.sys.Fs, pf.core.Where } {
+    let inner = "Library/Application Support/Steam/config/config.vdf"
+    let files: Vec<str> = if path == own_tool() { ["${steam_home()}/$inner", "${pf.core.Where.home()}/$inner"] } else { ["${pf.core.Where.home()}/$inner"] }
+    for f in files { if text_of(std.sys.Fs.read(f) ?? []).lower().contains("\"${user.lower()}\"") { return true } }
+    false
+}
+
+priv fn broken(why: str) -> Tool { .Failed { title: "The Steam tool didn’t install correctly", message: "Remove it in Steam Setup and install it again. ($why)" } }
+
+/// Fetches the tool from Valve and starts it once, so that it brings itself up to date.
+priv fn install(cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Tool needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where } {
+    say(.Tool { state: .Installing { what: "Downloading from Valve…", part: .None } })
+    let folder = tools_folder()
+    let partial = "$folder.partial"
+    let archive = "$partial/steamcmd.tar.gz"
+    let inner = "$partial/tool"
+    let _ = try { std.sys.Fs.remove_tree(partial)? }
+    defer { let _ = try { std.sys.Fs.remove_tree(partial)? } }
+    if (try { std.sys.Fs.make_dir_all(inner)? }) is .Err(_) { return broken("the folder can’t be written") }
+    match fetch(INSTALLER, .None, .Some(archive.clone()), 200000000, 600) {
+        .Ok(a) => { if a.code != 200 || weight(archive) < 100000 { return .Failed { title: "Couldn’t download Steam’s command-line tool", message: "Check your internet connection and try again. (code ${a.code})" } } }
+        .Err(e) => return .Failed { title: "Couldn’t download Steam’s command-line tool", message: if e is .Network { why } { "Check your internet connection and try again. ($why)" } else { e.message() } }
+    }
+    if cancel.load(.Acquire) { return .Missing }
+    say(.Tool { state: .Installing { what: "Unpacking…", part: .None } })
+    // Looked at before anything is unpacked, and moved into place only when all of it is good.
+    let (readable, list) = capture("/usr/bin/tar", ["-tzf", archive.clone()], 120)
+    if !readable || list.trim().is_empty() { return broken("the download isn’t a valid archive") }
+    for e in list.trim().split("\n") { if e.starts_with("/") || e.split("/").contains("..") { return broken("the archive contains unsafe paths") } }
+    let (unpacked, _) = capture("/usr/bin/tar", ["-xzf", archive.clone(), "-C", inner.clone()], 120)
+    if !unpacked { return broken("tar could not unpack it") }
+    if !links_inside(inner, inner) { return broken("the archive links outside itself") }
+    if !runs("$inner/steamcmd.sh") { return broken("steamcmd.sh is missing") }
+    let _ = try { std.sys.Fs.remove_tree(folder)? }
+    if (try { std.sys.Fs.rename(inner, folder)? }) is .Err(_) { return broken("it could not be moved into place") }
+    let path = own_tool()
+    for attempt in 0..2 {
+        say(.Tool { state: .Installing { what: "Starting it for the first time. This can take a few minutes.", part: .None } })
+        let ran = try { run_tool(path, ["+quit"], Limits { hard: 900.0 }, cancel, false, { b =>
+            if b is .Line { text, .. } { if portion(text) is .Some(p) { say(.Tool { state: .Installing { what: "Updating…", part: .Some(p) } }) } }
+            false
+        })? }
+        let .Ok(r) = ran else { return broken("it could not be started") }
+        if r.cancelled { return .Missing }
+        if r.result == .Some(.Refused { why: .NoRosetta }) { return .Rosetta }
+        if r.late { return .Failed { title: "Steam took too long to answer", message: "Check your connection and try again." } }
+        if r.status == .Some(0) { break }
+        if attempt == 1 { return .Failed { title: "Steam’s tool couldn’t finish its first start", message: "Try again. If it keeps failing, remove the tool and reinstall. (${r.detail()})" } }
+    }
+    inspect(path)
+}
+
+priv fn links_inside(root: str, folder: str) -> bool needs { std.sys.Fs } {
+    for n in names(folder) {
+        let path = "$folder/$n"
+        let kind = match try { std.sys.Fs.lstat(path)? } { .Ok(s) => s.kind, .Err(_) => return false }
+        if kind is .Dir && !links_inside(root, path) { return false }
+        if kind is .Symlink {
+            let to = std.sys.Fs.read_link(path) ?? "/"
+            if to.starts_with("/") || !std.path.normalize("$folder/$to").starts_with("$root/") { return false }
+        }
+    }
+    true
+}
+
+/// `Downloading update (1234 of 5678 KB)...` as a part of 1.
+priv fn portion(line: str) -> Option<f64> {
+    let .Ok(at) = try { line.find("(")? } else { return .None }
+    let rest = line[at + 1..line.len()].clone()
+    let w = rest.split(" ")
+    if w.len() < 4 || w[1] != "of" || !w[3].contains("B)") { return .None }
+    let (done, all) = (std.num.parse_f64(w[0]) ?? 0.0, std.num.parse_f64(w[2]) ?? 0.0)
+    if all > 0.0 { .Some(std.f64.min(1.0, done / all)) } else { .None }
+}
+
+/// Runs a command that needs the stored login; gives an answer when the login or the tool is the trouble.
+priv fn signed_in_run(path: str, args: [str], cancel: std.sync.Atomic<bool>, say: (move Told) -> (), line: str -> ()) -> Option<Owned> needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where } {
+    let ran = try { run_tool(path, args, Limits {}, cancel, false, { b => if b is .Line { text, .. } { line(text) }; false })? }
+    let .Ok(r) = ran else { return .Some(.Unsure { why: "Steam’s tool could not be started. You can still try a download." }) }
+    if r.result == .Some(.Refused { why: .SignIn }) {
+        say(.Account { known: false })
+        say(.Trouble { title: "Steam sign-in failed", message: "Your saved Steam login has expired. Sign in again." })
+        return .Some(.Unknown)
+    }
+    if r.result == .Some(.Refused { why: .NoRosetta }) { say(.Tool { state: .Rosetta }); return .Some(.Unknown) }
+    if r.late { .Some(.Unsure { why: "Steam took too long to answer. You can still try a download." }) } else { .None }
+}
+
+priv fn whole_word(line: str, w: str) -> bool {
+    for part in line.replace(",", " ").replace(":", " ").replace("(", " ").replace(")", " ").replace("\t", " ").split(" ") { if part.trim() == w { return true } }
+    false
+}
+
+// ---- the shared files ------------------------------------------------------------------------------------
+
+/// Valve's nested `"key" "value"` text, as one map from `a/b/c` to the value, in lower case.
+priv fn flatten(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let path: Vec<str> = []
+    let key: Option<str> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == 123 { path.push((key ?? "").lower()); key = .None } else if c == 125 {
+            if path.is_empty() { break }
+            let _ = path.pop() ?? ""
+            if path.is_empty() { break }
+            key = .None
+        } else if c == 34 {
+            let from = i
+            while i < text.len() && text.byte(i) != 34 { i += if text.byte(i) == 92 { 2 } else { 1 } }
+            let word = text[std.num.min(from, text.len())..std.num.min(i, text.len())].clone()
+            i += 1
+            if key is .Some(k) { out.insert("${std.text.join(path, "/")}/${k.lower()}", word); key = .None } else { key = .Some(word) }
+        }
+    }
+    out
+}
+
+priv fn count_at(all: Map<str, str>, key: str) -> u64 { std.num.parse_u64(all.get(key) ?? "") ?? 0 }
+
+/// The largest public Windows part of Wallpaper Engine that belongs to it alone: that holds the shared files.
+priv fn shared_depot(text: str) -> Option<Depot> {
+    let mark = "\"$STEAM_APP\""
+    let from = 0
+    // The first mention can be a line of the log; the block starts on a line of its own.
+    for l in text.split("\n") { if l.trim() == mark { break }; from += l.len() + 1 }
+    if from >= text.len() { return .None }
+    let all = flatten(text[from..text.len()])
+    let best: Option<Depot> = .None
+    for k in all.keys_view() {
+        let p = k.split("/")
+        if p.len() != 6 || p[1] != "depots" || p[3] != "manifests" || p[4] != "public" { continue }
+        let id = std.num.parse_u64(p[2]) ?? { continue }
+        let d = "$STEAM_APP/depots/$id"
+        if all.contains("$d/dlcappid") || all.contains("$d/depotfromapp") || !(all.get("$d/config/language") ?? "").is_empty() { continue }
+        if !(all.get("$d/config/oslist") ?? "windows").lower().contains("windows") { continue }
+        let (size, down) = (count_at(all, "$d/manifests/public/size"), count_at(all, "$d/manifests/public/download"))
+        let unpacked = if size > 0 { size } else { down }
+        if unpacked > (match best { .Some(b) => b.unpacked, .None => 0 }) { best = .Some(Depot { id, bytes: if down > 0 { down } else { size }, unpacked }) }
+    }
+    best
+}
+
+/// The folder `assets` in what was fetched, else the one that holds `shaders` or `materials`.
+priv fn find_assets(folder: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    let inner: Vec<str> = [n.clone() for n in names(folder) if is_folder("$folder/$n")]
+    for n in inner { if n.lower() == "assets" { return .Some("$folder/$n") } }
+    for n in inner { if n.lower() == "shaders" || n.lower() == "materials" { return .Some(folder.clone()) } }
+    if depth > 0 { for n in inner { if find_assets("$folder/$n", depth - 1) is .Some(f) { return .Some(f) } } }
+    .None
+}
+
+priv fn fetch_shared(path: str, user: str, depot: Depot, cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Shared needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where } {
+    let (_, room) = capture("/bin/df", ["-k", pf.core.Where.home()], 20)
+    let rows = room.trim().split("\n")
+    let cells: Vec<str> = [c.clone() for c in (rows.get(rows.len() - 1) ?? "").split(" ") if !c.is_empty()]
+    let free = (std.num.parse_u64(cells.get(3) ?? "") ?? 0) * 1024
+    if free > 0 && free < depot.unpacked / 5 * 6 { return .Failed { why: "About ${size_text(depot.unpacked / 5 * 6)} of free space is needed." } }
+    say(.Shared { state: .Fetching { part: .None } })
+    // `download_depot` pays no attention to the folder it is given and uses its own.
+    let own_root = "${path[0..path.rfind("/") ?? 0]}/steamapps"
+    let places: Vec<str> = ["$own_root/content/app_$STEAM_APP/depot_${depot.id}", "${staging()}/steamapps/content/app_$STEAM_APP/depot_${depot.id}"]
+    for p in places { if find_assets(p, 3) is .Some(f) { return claim(f, p, own_root, depot) } }
+    let args: Vec<str> = ["+@sSteamCmdForcePlatformType", "windows", "+force_install_dir", staging(), "+@NoPromptForPassword", "1", "+login", user.clone(), "+download_depot", STEAM_APP, "${depot.id}", "+quit"]
+    let before: u64 = 0
+    let ran = try { run_tool(path, args, Limits { idle: 300.0 }, cancel, false, { b =>
+        if b is .Line { .. } { return false }
+        let n = std.num.max(weight(places[0]), weight(places[1]))
+        if n > before { before = n; say(.Shared { state: .Fetching { part: .Some(std.f64.min(0.99, n.to_f64() / std.num.max(depot.unpacked, 1).to_f64())) } }); true } else { false }
+    })? }
+    let .Ok(r) = ran else { return .Failed { why: "Steam’s tool could not be started." } }
+    if r.cancelled { return .Missing }
+    if r.result == .Some(.Refused { why: .SignIn }) { say(.Account { known: false }); return .Failed { why: "Your saved Steam login has expired. Sign in again." } }
+    if r.late { return .Failed { why: "Steam took too long to answer." } }
+    for p in places { if find_assets(p, 3) is .Some(f) { return claim(f, p, own_root, depot) } }
+    .Failed { why: "Steam finished without the expected files. ${r.detail()}" }
+}
+
+/// Keeps the shared files and drops the rest, which is several hundred MB.
+priv fn claim(folder: str, depot_folder: str, root: str, depot: Depot) -> Shared needs { std.sys.Fs, pf.core.Where } {
+    let _ = try { std.sys.Fs.remove_tree(pf.core.assets())? }
+    if (try { std.sys.Fs.rename(folder, pf.core.assets())? }) is .Err(_) { return .Failed { why: "The files could not be moved into place." } }
+    let _ = try { std.sys.Fs.remove_tree(depot_folder)? }
+    let _ = try { std.sys.Fs.remove("$root/state_${STEAM_APP}_${depot.id}.patch")? }
+    .Ready
+}
+
+// ---- downloads -------------------------------------------------------------------------------------------
+
+/// Bytes in the way people read them.
+pub fn size_text(n: u64) -> str {
+    let (x, unit) = if n >= 1000000000 { (n.to_f64() / 1000000000.0, "GB") } else if n >= 1000000 { (n.to_f64() / 1000000.0, "MB") } else { (n.to_f64() / 1000.0, "KB") }
+    let tenth = std.f64.round(x * 10.0).to_u64()
+    if x < 10.0 && tenth % 10 != 0 { "${tenth / 10}.${tenth % 10} $unit" } else { "${std.f64.round(x).to_u64()} $unit" }
+}
+
+/// Whether macOS can decode the movie.
+priv fn plays(path: str) -> bool needs { pf.mac.Objc, pf.mac.Av } {
+    pf.mac.pooled() {
+        let .Some(a) = pf.mac.Av.asset(pf.mac.class(c"AVURLAsset"), pf.mac.Objc.file_url(pf.mac.class(c"NSURL"), pf.mac.word(path)), .None) else { return false }
+        pf.mac.Av.playable(a) && pf.mac.Objc.count(pf.mac.Av.tracks(a, pf.mac.word("vide"))) > 0
+    }
+}
+
+pub fn good_name(user: str) -> bool {
+    if user.len() < 2 || user.len() > 64 || user.starts_with("-") { return false }
+    for i in 0..user.len() { let c = user.byte(i); if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95) { return false } }
+    true
+}
+
+/// Tells how far a download is; it never goes back, and half a percent is the smallest step.
+priv fn further(shown: std.sync.Atomic<u64>, part: f64, id: str, say: (move Told) -> ()) {
+    // 0 before the first word, then one more than the thousandths.
+    let now = std.f64.clamp(part, 0.0, 0.99) * 1000.0
+    let was = shown.load(.Relaxed)
+    if was > 0 && now.to_u64() < was + 4 { return }
+    shown.store(now.to_u64() + 1, .Relaxed)
+    say(.Load { id: id.clone(), state: .Loading { part: if now >= 1.0 { .Some(now / 1000.0) } else { .None } } })
+}
+
+priv fn download(path: str, user: str, f: Find, cancel: std.sync.Atomic<bool>, say: (move Told) -> ()) -> Result<pf.core.Item, Oops>
+    needs { std.sys.Host, std.os.Libc, pty.PtySys, pf.core.Where, pf.mac.Objc, pf.mac.Av } {
+    if !good_name(user) { return .Err(.NoName) }
+    if !is_item(f.id) { return .Err(.BadLink) }
+    say(.Load { id: f.id.clone(), state: .SigningIn })
+    let stage = staging()
+    let _ = try { std.sys.Fs.remove_tree("$stage/steamapps/workshop")? }
+    let _ = try { std.sys.Fs.make_dir_all(stage)? }
+    let steam = "Library/Application Support/Steam"
+    let home = pf.core.Where.home()
+    let roots: Vec<str> = [stage.clone(), "$home/$steam", "${steam_home()}/$steam", path[0..path.rfind("/") ?? 0].clone(), "$home/Steam"]
+    let args: Vec<str> = ["+@ShutdownOnFailedCommand", "1", "+@NoPromptForPassword", "1", "+force_install_dir", stage.clone(), "+login", user.clone(), "+workshop_download_item", STEAM_APP, f.id.clone(), "+quit"]
+    let shown: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let before: u64 = 0
+    let ran = try { run_tool(path, args, Limits {}, cancel, false, { b =>
+        if b is .Line { heard, .. } {
+            match heard {
+                .Some(.SignedIn) => { say(.Account { known: true }); further(shown, 0.0, f.id, say) }
+                .Some(.Percent { part }) => further(shown, part, f.id, say)
+                _ => {}
+            }
+            return false
+        }
+        let all: u64 = 0
+        for r in roots { for k in ["downloads", "content"] { all += weight("$r/steamapps/workshop/$k/$STEAM_APP/${f.id}") } }
+        if all == before { false } else {
+            before = all
+            further(shown, if f.size > 0 { all.to_f64() / f.size.to_f64() } else { 0.0 }, f.id, say)
+            true
+        }
+    })? }
+    let .Ok(r) = ran else { return .Err(.NoTool) }
+    let named = match r.download() { .Ok(p) => p, .Err(e) => return .Err(e) }
+    say(.Load { id: f.id.clone(), state: .Importing })
+    let places: Vec<str> = [named]
+    for r in roots { places.push("$r/steamapps/workshop/content/$STEAM_APP/${f.id}") }
+    for p in places {
+        if p.is_empty() || !there("$p/project.json") { continue }
+        let made = add_download(f, p, { m => plays(m) })
+        let _ = try { std.sys.Fs.remove_tree("$stage/steamapps/workshop")? }
+        return made
+    }
+    .Err(.Empty)
+}
+
+test "Valve's text, sizes and names" {
+    let text = "Loading \"431960\" now\n\"431960\"\n{\n \"depots\"\n {\n  \"1\" { \"dlcappid\" \"5\" \"manifests\" { \"public\" { \"size\" \"900\" } } }\n  \"431961\"\n  {\n   \"config\" { \"oslist\" \"windows\" }\n   \"manifests\" { \"public\" { \"gid\" \"1\" \"size\" \"800\" \"download\" \"300\" } }\n  }\n }\n}\n\"other\" \"x\""
+    assert shared_depot(text) == .Some(Depot { id: 431961, bytes: 300, unpacked: 800 })
+    assert shared_depot("nothing") is .None && shared_depot("\"431960\"\n{ \"") is .None
+    assert size_text(1530000000) == "1.5 GB" && size_text(250000000) == "250 MB" && size_text(2000000) == "2 MB"
+    assert good_name("some_user") && !good_name("-x") && !good_name("a b")
+    assert portion("[ 10%] Downloading update (50 of 200 KB)...") == .Some(0.25) && whole_word(" - Apps\t: 431960, 5", "431960")
+}

@@ -18,6 +18,7 @@ pub shareable extern service Av {
     @objc("processInfo") fn process(class: Id) -> Id;
     @objc("globallyUniqueString") fn unique(process: Id) -> Id;
     @objc("URLAssetWithURL:options:") fn asset(class: Id, url: Id, options: Option<Id>) -> Option<Id>;
+    @objc("isPlayable") fn playable(asset: Id) -> bool;
     @objc("tracksWithMediaType:") fn tracks(asset: Id, kind: Id) -> Id;
     @objc("duration") fn duration(asset: Id) -> Time;
     @objc("naturalSize") fn size(track: Id) -> Size;

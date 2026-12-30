@@ -127,9 +127,12 @@ pub fn own_tool() -> str needs { pf.core.Where } { "${tools_folder()}/steamcmd.s
 pub fn steam_home() -> str needs { pf.core.Where } { "${pf.core.support()}/SteamHome" }
 pub fn staging() -> str needs { pf.core.Where } { "${pf.core.Where.home()}/Library/Caches/LiveWallpaperSteam" }
 
-/// Runs SteamCMD to its end. `line` sees every line; `grew` is asked twice a second whether files have grown,
-/// which counts as a sign of life. Ends it after a decisive line: on macOS it may never leave by itself.
-pub fn run_tool(path: str, args: [str], limits: Limits, cancel: std.sync.Atomic<bool>, enough: bool, line: |str, Option<Heard>| -> (), grew: || -> bool) -> Run
+/// What `run_tool` tells its caller.
+pub enum Beat { Line { text: str, heard: Option<Heard> }, Tick }
+
+/// Runs SteamCMD to its end. `see` gets every line, and a tick twice a second to say whether files have
+/// grown, which counts as a sign of life. Ends it after a decisive line: on macOS it may never leave by itself.
+pub fn run_tool(path: str, args: [str], limits: Limits, cancel: std.sync.Atomic<bool>, enough: bool, see: |Beat| -> bool) -> Run
     needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, pf.core.Where } fails { std.sys.IoError } {
     let r = Run {}
     if cancel.load(.Acquire) { r.cancelled = true; return r }
@@ -153,7 +156,7 @@ pub fn run_tool(path: str, args: [str], limits: Limits, cancel: std.sync.Atomic<
                 r.last = tidy(l)
                 if has(l.lower(), ["error", "fail"]) { r.bad = r.last.clone() }
                 let h = hear(bare(l))
-                line(l, h.clone())
+                let _ = see(.Line { text: l.clone(), heard: h.clone() })
                 let .Some(what) = h else { continue }
                 if what is .Updating { updating = true }
                 if what is .SignedIn { updating = false }
@@ -169,7 +172,7 @@ pub fn run_tool(path: str, args: [str], limits: Limits, cancel: std.sync.Atomic<
             let ask = bare(rest).trim().lower()
             if r.result is .None && ask.ends_with(":") && has(ask, ["password", "code", "guard"]) { r.result = .Some(.Refused { why: .SignIn }); break }
         }
-        if now - asked >= 0.5 { asked = now; if grew() { alive = now } }
+        if now - asked >= 0.5 { asked = now; if see(.Tick) { alive = now } }
         if cancel.load(.Acquire) { r.cancelled = true; break }
         if decided is .Some(at) && now - at >= 5.0 { break }
         if decided is .None && (now - alive >= (if updating { limits.updating } else { limits.idle }) || now - began >= limits.hard) { r.late = true; break }
@@ -404,9 +407,9 @@ test "a password, a wrong code, then the right one" {
         let bad = sign_in_with(run, [path.clone()], "nope", codes, never) { _ => {} }
         std.sync.Channel.release(move codes)
         assert bad is .Failed { .. }
-        let r = run_tool(run, [path.clone(), "+get"], Limits {}, never, false, { _, _ => {} }, { => false })?
+        let r = run_tool(run, [path.clone(), "+get"], Limits {}, never, false, { _ => false })?
         assert r.download() == .Ok("/tmp/x")
-        let late = run_tool(run, [path.clone(), "+slow"], Limits { idle: 1.0 }, never, false, { _, _ => {} }, { => false })?
+        let late = run_tool(run, [path.clone(), "+slow"], Limits { idle: 1.0 }, never, false, { _ => false })?
         assert late.download() == .Err(.TimedOut)
     }
 }
