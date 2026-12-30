@@ -1,0 +1,1283 @@
+/// Turns a loaded scene into draws, and draws a frame of it.
+/// Matrices are column-major, as Metal reads them: `mul(a, b)` applies `b` first. Design space is
+/// y down from the top left; scene files are y up.
+namespace pf.scene
+
+@derive(Copy, Eq)
+pub enum Fit { Fill, Fit, Stretch, Unscaled, Blurred }
+
+@derive(Copy)
+pub struct Input { time: f32, dt: f32, pointer: [f32; 2] = [0.5, 0.5], down: bool = false, parallax: [f32; 2] = [0.5, 0.5] }
+
+priv const NONE: u64 = std.u64.MAX
+priv const WHITE: u64 = 0
+priv const BLACK: u64 = 1
+// Render targets by name; the engine interns the rest.
+priv const PREVIOUS: u64 = 0
+priv const FRAME: u64 = 1
+priv const FRAME_NAME: str = "_rt_FullFrameBuffer"
+/// Magnifies a parallax scene so that its shift does not uncover an edge.
+priv const PARALLAX_ZOOM: f32 = 1.06
+
+/// Maps the unit quad onto a whole render target.
+priv const WHOLE: mat.M4 = mat.M4 { m: [2.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0] }
+
+priv fn mul(a: mat.M4, b: mat.M4) -> mat.M4 { mat.mul(b, a) }
+/// `m` after a move by x, y.
+priv fn moved(m: mat.M4, x: f32, y: f32) -> mat.M4 {
+    let o = m
+    for i in 0u64..4 { o.m[12 + i] = m.m[i] * x + m.m[4 + i] * y + m.m[12 + i] }
+    o
+}
+priv fn scaled(m: mat.M4, x: f32, y: f32) -> mat.M4 {
+    let o = m
+    for i in 0u64..4 { o.m[i] = m.m[i] * x; o.m[4 + i] = m.m[4 + i] * y }
+    o
+}
+/// Inverse of the x, y part.
+priv fn undo(a: mat.M4) -> mat.M4 {
+    let m = a.m
+    let det = m[0] * m[5] - m[1] * m[4]
+    if std.f32.abs(det) < 0.000000000001 { return mat.IDENTITY }
+    let o = mat.IDENTITY
+    let (p, q, r, s) = (m[5] / det, -m[1] / det, -m[4] / det, m[0] / det)
+    o.m[0] = p; o.m[1] = q; o.m[4] = r; o.m[5] = s
+    o.m[12] = -(p * m[12] + r * m[13])
+    o.m[13] = -(q * m[12] + s * m[13])
+    o
+}
+priv fn at(m: mat.M4, x: f32, y: f32) -> [f32; 2] { [m.m[0] * x + m.m[4] * y + m.m[12], m.m[1] * x + m.m[5] * y + m.m[13]] }
+priv fn stretch(m: mat.M4) -> [f32; 2] { [std.f32.hypot(m.m[0], m.m[1]), std.f32.hypot(m.m[4], m.m[5])] }
+
+// Uniforms the engine fills in.
+
+@derive(Copy, Eq)
+priv enum Live {
+    Mvp, Model, ModelInverse, ViewProjection, MvpInverse, TexProjectionInverse, Identity
+    Time, FrameTime, DayTime, Screen, Pointer, Parallax
+    Resolution(u64), Texel(u64), TexelSize, TexelHalf
+    Color4, Color3, Alpha, SpriteRotation, SpriteMove
+    Audio { right: bool, n: u64 }
+}
+
+/// Whether it can differ between two frames of the same scene.
+priv fn Live.moves(d: Live) -> bool { d is .Time | .FrameTime | .DayTime | .Pointer | .Parallax | .SpriteRotation | .SpriteMove | .Audio { .. } }
+
+priv fn live(name: str) -> Option<Live> {
+    match name {
+        "g_ModelViewProjectionMatrix" | "g_EffectModelViewProjectionMatrix" => .Some(.Mvp)
+        "g_ModelMatrix" | "g_EffectModelMatrix" | "g_AltModelMatrix" => .Some(.Model)
+        "g_ModelMatrixInverse" => .Some(.ModelInverse)
+        "g_ViewProjectionMatrix" | "g_AltViewProjectionMatrix" => .Some(.ViewProjection)
+        "g_ModelViewProjectionMatrixInverse" | "g_EffectModelViewProjectionMatrixInverse" => .Some(.MvpInverse)
+        "g_EffectTextureProjectionMatrixInverse" => .Some(.TexProjectionInverse)
+        "g_EffectTextureProjectionMatrix" | "g_NormalModelMatrix" => .Some(.Identity)
+        "g_Time" => .Some(.Time)
+        "g_Frametime" => .Some(.FrameTime)
+        "g_Daytime" | "g_DayTime" => .Some(.DayTime)
+        "g_Screen" => .Some(.Screen)
+        "g_PointerPosition" | "g_PointerPositionLast" => .Some(.Pointer)
+        "g_ParallaxPosition" => .Some(.Parallax)
+        "g_TexelSize" => .Some(.TexelSize)
+        "g_TexelSizeHalf" => .Some(.TexelHalf)
+        "g_Color4" => .Some(.Color4)
+        "g_Color" => .Some(.Color3)
+        "g_Alpha" | "g_UserAlpha" => .Some(.Alpha)
+        "g_Texture0Rotation" => .Some(.SpriteRotation)
+        "g_Texture0Translation" => .Some(.SpriteMove)
+        _ => {
+            for head in ["g_AudioSpectrum", "g_Texture"] {
+                if !name.starts_with(head) { continue }
+                let to = head.len()
+                while to < name.len() && name.byte(to) >= '0' && name.byte(to) <= '9' { to += 1 }
+                let n = std.num.parse_u64(name[head.len()..to]) ?? { return .None }
+                match name[to..] {
+                    "Resolution" => { return .Some(.Resolution(n)) }
+                    "Texel" => { return .Some(.Texel(n)) }
+                    "Left" | "Right" => { return .Some(.Audio { right: name.ends_with("Right"), n }) }
+                    _ => { return .None }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Where a uniform's values go in its stage's block.
+@derive(Copy)
+priv struct Hole { rows: u64, cols: u64, count: u64, whole: bool, offset: u64, stride: u64, column: u64 }
+
+priv fn hole(u: shader.Uniform) -> Hole { Hole { rows: u.ty.n, cols: u.ty.c, count: u.count(), whole: u.ty.k is .Int | .Uint | .Bool, offset: u.offset / 4, stride: u.stride / 4, column: u.column / 4 } }
+
+/// Writes values; a smaller matrix takes the top left of a 4x4 one, missing values stay.
+priv fn Hole.put(h: Hole, mut block: Vec<u32>, v: [f32]) {
+    let each = if h.cols > 1 && v.len() == 16 * h.count { 16 } else { h.rows * h.cols }
+    for e in 0..h.count {
+        let from = e * each
+        if e > 0 && from + each > v.len() { return }
+        let column = if each == 16 || (e == 0 && v.len() == 16) { 4 } else { h.rows }
+        for c in 0..h.cols {
+            for r in 0..h.rows {
+                let i = from + c * column + r
+                let to = h.offset + e * h.stride + c * h.column + r
+                if i < v.len() && to < block.len() { block[to] = if h.whole { v[i].to_i32().to_u32() } else { v[i].to_bits() } }
+            }
+        }
+    }
+}
+
+// What a rebuilt scene is made of.
+
+/// A texture and how it is read; several pictures make a sprite sheet.
+priv struct Image { key: str, pictures: Vec<pf.mac.Id>, res: [f32; 4], frames: Vec<tex.Frame>, seconds: f32, sampler: u64 }
+
+priv fn Image.frame(i: Image, time: f32) -> tex.Frame {
+    if i.seconds <= 0.0 { return i.frames[0] }
+    let t = time - std.f32.floor(time / i.seconds) * i.seconds
+    for f in i.frames { t -= f.seconds; if t < 0.0 { return f } }
+    i.frames[i.frames.len() - 1]
+}
+
+@derive(Copy)
+priv enum Src { Unset, Image(u64), Target(u64) }
+
+@derive(Copy)
+priv struct Slot { index: u64, slot: u64, src: Src }
+
+@derive(Copy)
+priv struct Fill { vertex: bool, hole: Hole, what: Live }
+
+/// One draw of a scene shader: everything about it that does not change between frames.
+priv struct Item { pipeline: pf.mac.Id, vertex: Vec<Slot>, fragment: Vec<Slot>, vs: Vec<u32>, fs: Vec<u32>, fills: Vec<Fill>, reads_frame: bool, moves: bool }
+
+@derive(Copy)
+priv struct Step { item: u64, target: u64 }
+@derive(Copy)
+priv struct Buffer { name: u64, scale: f32 }
+priv struct Chain { steps: Vec<Step>, buffers: Vec<Buffer> }
+
+@derive(Copy)
+priv struct Spot { world: mat.M4, size: [f32; 2], anchor: [f32; 2], color: [f32; 3], alpha: f32, compose: bool }
+
+priv struct Flock { sim: particles.Sim, image: u64, normal: u64, blend: pf.gpu.Blend }
+priv struct Rig { puppet: puppet.Puppet, playing: Vec<puppet.Playing>, vertices: pf.mac.Id, indices: pf.mac.Id, image: u64, blend: pf.gpu.Blend, pose: Vec<mat.M4> }
+
+priv struct Drawn {
+    id: i64
+    shown: bool
+    base: u64 = NONE
+    /// The base pass when effects follow: it fills a buffer instead of blending with the screen.
+    base_fx: u64 = NONE
+    image: u64 = NONE
+    chains: Vec<Chain> = []
+    blend: pf.gpu.Blend = .Translucent
+    spot: Option<Spot> = .None
+    text: Option<[f32; 4]> = .None
+    /// Nothing in the effects moves, so their result is kept.
+    still: bool = false
+    kept: Option<pf.gpu.Target> = .None
+    /// The particle system or skeleton of a visible layer that has one; at most one element, as a
+    /// list so that it is changed in place.
+    flock: Vec<Flock> = []
+    rig: Vec<Rig> = []
+}
+
+/// A layer's placement, parsed.
+@derive(Copy)
+priv struct Node { parent: u64, x: f32, y: f32, turn: f32, sx: f32, sy: f32, depth: [f32; 2], mount: Option<mat.M4> = .None, follows: bool = false }
+
+priv struct Program { key: str, lib: pf.mac.Id, msl: shader.Msl, pipelines: Vec<Pipe> }
+@derive(Copy)
+priv struct Pipe { blend: pf.gpu.Blend, samples: u64, id: pf.mac.Id }
+
+@derive(Copy)
+priv struct Bloom { threshold: f32, strength: f32, tint: [f32; 3] }
+
+/// Scene-wide settings in effect.
+@derive(Copy)
+priv struct Look { clear: [f32; 3] = [0.0, 0.0, 0.0], shift: Option<Shift> = .None, shake: Option<[f32; 3]> = .None, bloom: Option<Bloom> = .None }
+
+pub struct Engine {
+    gpu: pf.gpu.Gpu
+    vfs: Vfs
+    scene: Scene
+    props: Props
+    warnings: Vec<str>
+    fit: Fit = .Blurred
+    pan: [f32; 2] = [0.0, 0.0]
+    zoom: f32 = 1.0
+    /// Hides clocks and the like: a recorded loop cannot follow the time.
+    hide_scripted: bool = false
+    audio: [Vec<f32>; 2] = [[], []]
+    priv samples: u64 = 1
+    priv images: Vec<Image> = []
+    priv by_name: Map<str, u64>
+    priv sources: Map<str, shader.Source>
+    priv programs: Vec<Program> = []
+    priv items: Vec<Item> = []
+    priv drawn: Vec<Drawn> = []
+    priv nodes: Vec<Node> = []
+    /// Layers another layer samples, by the name of the buffer; drawn first.
+    priv sampled: Vec<Buffer> = []
+    priv names: Map<str, u64>
+    /// This frame's render targets by name.
+    priv named: Vec<Option<pf.gpu.Target>> = []
+    priv pool: pf.gpu.Pool
+    priv msaa: Option<pf.gpu.Target> = .None
+    priv look: Look = Look {}
+    priv drift: [f32; 2] = [0.0, 0.0]
+    priv shake: [f32; 2] = [0.0, 0.0]
+    priv text_scale: f32 = 0.0
+    priv sprites: Vec<f32> = []
+}
+
+pub fn Engine.load(move vfs: Vfs, move props: Props) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let warnings: Vec<str> = []
+    let scene = Scene.load(vfs, mut warnings)?
+    let e = Engine { gpu: pf.gpu.Gpu.open()?, vfs, scene, props, warnings, by_name: Map.new(), sources: Map.new(), names: Map.new(), pool: pf.gpu.Pool.new() }
+    for c in [[255u8, 255, 255, 255], [0, 0, 0, 255]] { e.images.push(Image { key: "", pictures: [e.gpu.solid(c)?], res: [1.0, 1.0, 1.0, 1.0], frames: [], seconds: 0.0, sampler: 1 }) }
+    let _ = e.target_name("previous")
+    let _ = e.target_name(FRAME_NAME)
+    e.rebuild()
+    e
+}
+
+pub fn Engine.close(move e: Engine) needs { pf.mac.Objc } {
+    e.trim()
+    for i in 0..e.drawn.len() { drop_layer(mut e.drawn[i]) }
+    for i in e.images { for p in i.pictures { pf.mac.Objc.release(p) } }
+    for p in e.programs { for x in p.pipelines { pf.mac.Objc.release(x.id) }; pf.mac.Objc.release(p.lib) }
+    e.gpu.close()
+}
+
+priv fn drop_layer(mut d: Drawn) needs { pf.mac.Objc } { for r in d.rig { pf.mac.Objc.release(r.vertices); pf.mac.Objc.release(r.indices) }; d.rig = [] }
+
+/// Frees what the next frame can make again.
+pub fn Engine.trim(mut e: Engine) needs { pf.mac.Objc } {
+    for i in 0..e.drawn.len() { if e.drawn[i].kept is .Some(t) { pf.mac.Objc.release(t.t); e.drawn[i].kept = .None } }
+    if e.msaa is .Some(t) { pf.mac.Objc.release(t.t); e.msaa = .None }
+    e.pool.clear()
+}
+
+pub fn Engine.set_samples(mut e: Engine, n: u64) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    let n: u64 = if n < 2 { 1 } else if n < 4 { 2 } else { 4 }
+    if n == e.samples { return }
+    e.samples = n
+    if e.msaa is .Some(t) { pf.mac.Objc.release(t.t); e.msaa = .None }
+    e.rebuild()
+}
+
+priv fn Engine.target_name(mut e: Engine, name: str) -> u64 {
+    if e.names.lookup(name) is .Some(i) { return i }
+    let i = e.named.len()
+    e.names.insert(name.clone(), i)
+    e.named.push(.None)
+    i
+}
+
+priv fn Engine.layer(e: Engine, id: i64) -> u64 { e.scene.layers.find_index({ l => l.id == id }) ?? NONE }
+priv fn Engine.parent(e: Engine, i: u64) -> u64 { match e.scene.layers[i].parent { .Some(p) => e.layer(p), .None => NONE } }
+
+priv fn Engine.visible(e: Engine, index: u64) -> bool {
+    if e.hide_scripted && e.scene.layers[index].content is .Text(_) && (e.scene.scripts.any { s => s.layer == e.scene.layers[index].id && s.field.starts_with("text") }) { return false }
+    let i = index
+    for _k in 0u64..32 {
+        if i == NONE { return true }
+        if !e.scene.layers[i].visible.truthy(e.props) { return false }
+        i = e.parent(i)
+    }
+    false
+}
+
+/// Prepares every draw again after a property, script or setting changed what is drawn. Textures,
+/// programs, running particle systems and meshes carry over.
+pub fn Engine.rebuild(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    e.settle()
+    e.sampled = e.find_sampled()
+    let old = std.mem.take(mut e.drawn)
+    e.items.clear()
+    for i in 0..e.scene.layers.len() {
+        let kept = Drawn { id: 0, shown: false }
+        if (old.find_index { d => d.id == e.scene.layers[i].id }) is .Some(o) { kept = std.mem.replace(mut old[o], Drawn { id: -2, shown: false }) }
+        if kept.kept is .Some(t) { e.pool.give(t) }
+        let d = e.build(i)
+        d.flock = std.mem.take(mut kept.flock)
+        d.rig = std.mem.take(mut kept.rig)
+        if !d.shown { drop_layer(mut d); d.flock = [] }
+        e.drawn.push(move d)
+        if e.visible(i) { e.animate(i) }
+    }
+    for i in 0..old.len() { drop_layer(mut old[i]) }
+    e.sweep()
+    let seen: Vec<str> = []
+    for w in e.warnings { if !seen.contains(w) { seen.push(w.clone()) } }
+    e.warnings = seen
+}
+
+/// Loads or refreshes a layer's particle system or skeleton.
+priv fn Engine.animate(mut e: Engine, i: u64) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    let name = e.scene.layers[i].name.clone()
+    match e.scene.layers[i].content {
+        .Particles(p) => {
+            if !e.drawn[i].flock.is_empty() { return }
+            let p = p.clone()
+            match try { e.flock(i, p)? } { .Ok(f) => e.drawn[i].flock.push(f), .Err(x) => e.warnings.push("layer $name: ${x.msg}; particles skipped") }
+        }
+        .Puppet { puppet: p, .. } => {
+            let p = p.clone()
+            if e.drawn[i].rig.is_empty() {
+                match try { e.rig(i, p)? } {
+                    .Ok(r) => e.drawn[i].rig.push(r)
+                    // Its picture is still there; unwarped beats a hole in the scene.
+                    .Err(x) => { e.warnings.push("layer $name: ${x.msg}; drawn as a plain image"); return }
+                }
+            }
+            let playing: Vec<puppet.Playing> = []
+            for m in p.moves {
+                    if !m.visible.truthy(e.props) { continue }
+                    if (e.drawn[i].rig[0].puppet.animations.find_index { a => a.id == m.id }) is .Some(index) { playing.push(puppet.Playing { index, rate: m.rate.num(e.props, 1.0), blend: std.f32.clamp(m.blend.num(e.props, 1.0), 0.0, 1.0), additive: m.additive }) }
+            }
+            e.drawn[i].rig[0].playing = playing
+        }
+        _ => {}
+    }
+}
+
+priv fn Engine.flock(mut e: Engine, i: u64, p: ParticleLayer) -> Flock needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let system = particles.System.read(e.vfs.json(p.system)?)
+    let m = Material.load(e.vfs, system.material)?
+    // A fixed seed keeps a picture of a given time reproducible.
+    let sim = particles.Sim.new(move system, 0x9E3779B97F4A7C15u64.wrapping_mul(i + 1))
+    if p.instance.is_object() { sim.apply(resolve(p.instance, e.props)) }
+    let image = if m.textures.is_empty() || m.textures[0].is_empty() { NONE } else { e.image(m.textures[0], true) }
+    let normal = if (m.combos.lookup("REFRACT") ?? 0) != 0 && m.textures.len() > 1 && image != NONE { e.image(m.textures[1], false) } else { NONE }
+    Flock { sim, image: if image == NONE { WHITE } else { image }, normal, blend: m.blend }
+}
+
+priv fn Engine.rig(mut e: Engine, i: u64, p: PuppetLayer) -> Rig needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let .Some(read) = e.vfs.with(p.model) { d => try { puppet.parse(d)? } } else { fail Error { msg: "missing file: ${p.model}" } }
+    let model = read?
+    let vertices = pf.gpu.Metal.new_words(e.gpu.device, model.vertices, model.vertices.len() * 4, 0)
+    let indices = pf.gpu.Metal.new_buffer(e.gpu.device, model.indices, 0)
+    let (.Some(vertices), .Some(indices)) = (vertices, indices) else { fail Error { msg: "puppet is empty" } }
+    let (image, blend) = match e.scene.layers[i].content { .Puppet { material: m, .. } => (if m.textures.is_empty() { "" } else { m.textures[0].clone() }, m.blend), _ => ("", pf.gpu.Blend.Translucent) }
+    let image = if image.is_empty() { NONE } else { e.image(image, true) }
+    Rig { puppet: model, playing: [], vertices, indices, image: if image == NONE { WHITE } else { image }, blend, pose: [] }
+}
+
+/// Reads the settings and placements that a user property or a script may have changed.
+priv fn Engine.settle(mut e: Engine) {
+    let g = e.scene.general
+    let look = Look { clear: g.clear.vec3(e.props, [0.0, 0.0, 0.0]), shift: g.shift(e.props) }
+    if g.shake.truthy(e.props) { look.shake = .Some([g.shake_amplitude.num(e.props, 0.5), g.shake_roughness.num(e.props, 1.0), g.shake_speed.num(e.props, 3.0)]) }
+    if g.bloom.truthy(e.props) { look.bloom = .Some(Bloom { threshold: g.bloom_threshold.num(e.props, 0.65), strength: g.bloom_strength.num(e.props, 2.0), tint: g.bloom_tint.vec3(e.props, [1.0, 1.0, 1.0]) }) }
+    e.look = look
+    let nodes: Vec<Node> = []
+    for i in 0..e.scene.layers.len() {
+        let l = e.scene.layers[i]
+        let o = l.origin.vec3(e.props, [0.0, 0.0, 0.0])
+        let s = l.scale.vec3(e.props, [1.0, 1.0, 1.0])
+        let parent = e.parent(i)
+        nodes.push(Node { parent, x: o[0], y: if parent == NONE { e.scene.height - o[1] } else { -o[1] }, turn: -l.angles.vec3(e.props, [0.0, 0.0, 0.0])[2], sx: s[0], sy: s[1], depth: l.parallax.vec2(e.props, [0.0, 0.0]) })
+    }
+    // A layer on a puppet's attachment point moves with it, and so do its children.
+    for i in 0..nodes.len() {
+        let p = i
+        for _k in 0u64..32 {
+            if p == NONE { break }
+            if !e.scene.layers[p].attachment.is_empty() { nodes[i].follows = true; break }
+            p = nodes[p].parent
+        }
+    }
+    e.nodes = nodes
+}
+
+priv fn Engine.world(e: Engine, i: u64, depth: u64) -> mat.M4 {
+    let n = e.nodes[i]
+    let (sin, cos) = std.f32.sin_cos(n.turn)
+    let w = mat.IDENTITY
+    w.m[0] = cos * n.sx; w.m[1] = sin * n.sx; w.m[4] = -sin * n.sy; w.m[5] = cos * n.sy
+    w.m[12] = n.x; w.m[13] = n.y
+    if n.mount is .Some(m) { w = mul(m, w) }
+    if n.parent != NONE && depth < 32 { w = mul(e.world(n.parent, depth + 1), w) }
+    // In design units and after the parent: a child moves with its parent's shift plus its own.
+    let room = (1.0 - 1.0 / PARALLAX_ZOOM) / 2.0
+    w.m[12] = w.m[12] + std.f32.clamp(n.depth[0] * e.drift[0], -e.scene.width * room, e.scene.width * room)
+    w.m[13] = w.m[13] + std.f32.clamp(n.depth[1] * e.drift[1], -e.scene.height * room, e.scene.height * room)
+    w
+}
+
+/// Every layer composite that a visible layer samples, each after the ones it samples itself.
+priv fn Engine.find_sampled(mut e: Engine) -> Vec<Buffer> {
+    let uses: Vec<Vec<Buffer>> = []
+    for i in 0..e.scene.layers.len() {
+        let names: Vec<str> = []
+        match e.scene.layers[i].content { .Image(m) | .Puppet { material: m, .. } => names.append_cloned(m.textures), _ => {} }
+        for x in e.scene.layers[i].effects { for p in x.passes { names.append_cloned(p.material.textures) } }
+        let mine: Vec<Buffer> = []
+        for n in names {
+            if !n.starts_with("_rt_imageLayerComposite_") { continue }
+            let id = n[24..].clone()
+            let end = id.find("_") ?? id.len()
+            let layer = e.layer((std.num.parse_u64(id[0..end]) ?? NONE).to_i64())
+            if layer != NONE && layer != i { mine.push(Buffer { name: e.target_name(n), scale: layer.to_f32() }) }
+        }
+        uses.push(move mine)
+    }
+    let out: Vec<Buffer> = []
+    for i in 0..uses.len() { if e.visible(i) { for u in uses[i] { visit(uses, u, [i], mut out) } } }
+    out
+}
+
+/// `scale` holds the layer index here.
+priv fn visit(uses: Vec<Vec<Buffer>>, b: Buffer, path: Vec<u64>, mut out: Vec<Buffer>) {
+    let i = b.scale.to_u64()
+    if path.contains(i) || (out.any { o => o.name == b.name }) { return }
+    let deeper = path.clone()
+    deeper.push(i)
+    for u in uses[i] { visit(uses, u, deeper, mut out) }
+    out.push(b)
+}
+
+priv fn Engine.build(mut e: Engine, i: u64) -> Drawn needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    let d = Drawn { id: e.scene.layers[i].id, shown: e.visible(i) }
+    let sampled = e.sampled.any { b => b.scale.to_u64() == i }
+    // A hidden layer loads nothing; the property change that shows it rebuilds.
+    if !d.shown && !sampled { return d }
+    let name = e.scene.layers[i].name.clone()
+    let m = match e.scene.layers[i].content {
+        .Image(m) | .Puppet { material: m, .. } => m.clone()
+        .Text(_) => {
+            match e.write(i) { .Some(r) => d.text = .Some(r), .None => { return d } }
+            Material { shader: "genericimage2", blend: .Translucent, textures: ["@text/${d.id}"], combos: Map.new(), constants: Map.new() }
+        }
+        _ => { return d }
+    }
+    d.blend = m.blend
+    if !m.textures.is_empty() && !m.textures[0].is_empty() && !m.textures[0].starts_with("_rt_") { d.image = e.image(m.textures[0], true) }
+    let (samples, blend) = (e.samples, m.blend)
+    match try { e.item(m, blend, samples, [], false)? } { .Ok(x) => d.base = x, .Err(x) => e.warnings.push("layer $name: ${x.msg}; drawing its texture directly") }
+    let mode = m.combos.lookup("BLENDMODE") ?? 0
+    if !e.scene.layers[i].effects.is_empty() && d.base != NONE {
+        // The colour blend mode applies when the finished layer meets the screen.
+        let plain = m.clone()
+        let _ = plain.combos.remove("BLENDMODE")
+        d.base_fx = e.item(plain, .Disabled, 1, [], false) ?? NONE
+        // A shader that cannot blend by itself, like `flat`, hands that to the stock one.
+        if d.base_fx != NONE && mode != 0 && !e.items[d.base].reads_frame {
+            let wrap = Material { shader: "genericimage2", blend, textures: [], combos: m.combos.clone(), constants: Map.new() }
+            d.base = e.item(wrap, blend, samples, [], false) ?? d.base
+        }
+    }
+    let effects = e.scene.layers[i].effects.clone()
+    for x in effects {
+        if !x.visible.truthy(e.props) { continue }
+        match try { e.chain(x)? } { .Ok(c) => d.chains.push(move c), .Err(why) => e.warnings.push("layer $name: effect ${x.name} skipped: ${why.msg}") }
+    }
+    d.spot = e.place(i, d.image)
+    d.still = !d.chains.is_empty() && d.base != NONE && !e.items[d.base].reads_frame && (d.image == NONE || e.images[d.image].frames.len() <= 1) && (d.base_fx == NONE || e.quiet(d.base_fx))
+    if d.spot is .Some(s) && s.compose { d.still = false }
+    for c in d.chains { for s in c.steps { if !e.quiet(s.item) { d.still = false } } }
+    d
+}
+
+priv fn Engine.quiet(e: Engine, item: u64) -> bool { !e.items[item].reads_frame && !e.items[item].moves }
+
+priv fn Engine.chain(mut e: Engine, x: Effect) -> Chain needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let c = Chain { steps: [], buffers: [Buffer { name: e.target_name(f.name), scale: std.f32.max(f.scale, 1.0) } for f in x.fbos] }
+    for p in x.passes {
+        let target = if p.target.is_empty() { NONE } else { e.target_name(p.target) }
+        c.steps.push(Step { item: e.item(p.material, p.material.blend, 1, p.binds, true)?, target })
+    }
+    c
+}
+
+priv fn Engine.place(e: Engine, i: u64, image: u64) -> Option<Spot> {
+    let l = e.scene.layers[i]
+    let size = if l.size[0] > 0.0 && l.size[1] > 0.0 { l.size } else if image != NONE { [e.images[image].res[2], e.images[image].res[3]] } else { return .None }
+    let c = l.color.vec3(e.props, [1.0, 1.0, 1.0])
+    let compose = match l.content { .Image(m) => m.shader == "composelayer", _ => false }
+    .Some(Spot { world: e.world(i, 0), size, anchor: [l.alignment[0] * size[0], l.alignment[1] * size[1]], color: [c[0] * l.brightness, c[1] * l.brightness, c[2] * l.brightness], alpha: l.alpha.num(e.props, 1.0), compose })
+}
+
+/// Renders a text layer into its image and says where in the layer's box it goes.
+priv fn Engine.write(mut e: Engine, i: u64) -> Option<[f32; 4]> needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    let l = e.scene.layers[i]
+    let .Text(t) = l.content else { return .None }
+    let scale: f32 = if e.text_scale > 0.0 { e.text_scale } else { 2.0 }
+    // The editor fits the box to its text, so the box against the font's line height at the stored
+    // size gives the points-to-design factor.
+    let probe = text.font(e.vfs, t.font, t.points)
+    let line = text.line_height(probe)
+    pf.mac.Cg.release(probe)
+    let inner = l.size[1] - 2.0 * t.padding
+    let k: f32 = if line > 0.0 && inner > 0.0 { std.f32.clamp(inner / line, 1.0, 8.0) } else { 4.0 }
+    let font = text.font(e.vfs, t.font, t.points * k)
+    let r = text.render(font, t, l.size, scale)
+    pf.mac.Cg.release(font)
+    let .Some(r) = move r else { return .None }
+    let key = "@text/${l.id}"
+    let (w, h) = (r.bitmap.w, r.bitmap.h)
+    let id = e.picture(r.bitmap) ?? { return .None }
+    let res = [w.to_f32(), h.to_f32(), w.to_f32(), h.to_f32()]
+    if e.by_name.lookup(key) is .Some(at) {
+        for p in e.images[at].pictures { pf.mac.Objc.release(p) }
+        e.images[at].pictures = [id]
+        e.images[at].res = res
+    } else { let _ = e.keep(Image { key, pictures: [id], res, frames: [], seconds: 0.0, sampler: 0 }) }
+    .Some(r.rect)
+}
+
+/// Draws the texts again after a script changed one or the screen scale moved.
+priv fn Engine.rewrite(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    for i in 0..e.drawn.len() {
+        if !(e.scene.layers[i].content is .Text(_)) { continue }
+        if e.drawn[i].base == NONE && e.drawn[i].shown { e.rebuild(); return }
+        if e.drawn[i].kept is .Some(t) { e.pool.give(t); e.drawn[i].kept = .None }
+        if e.drawn[i].base == NONE { continue }
+        match e.write(i) { .Some(r) => e.drawn[i].text = .Some(r), .None => e.drawn[i].text = .Some([0.0, 0.0, 0.0, 0.0]) }
+    }
+}
+
+priv fn Engine.picture(e: Engine, b: pf.mac.Bitmap) -> pf.mac.Id needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let t = e.gpu.canvas(pf.gpu.RGBA8, b.w, b.h)?
+    pf.gpu.Metal.write(t, pf.gpu.Region { w: b.w, h: b.h }, 0, b.pixels, b.w * 4)
+    t
+}
+
+/// Stores an image in a free place and says where.
+priv fn Engine.keep(mut e: Engine, move i: Image) -> u64 {
+    let free = e.images.find_index({ x => x.pictures.is_empty() }) ?? e.images.len()
+    e.by_name.insert(i.key.clone(), free)
+    if free == e.images.len() { e.images.push(move i) } else { e.images[free] = move i }
+    free
+}
+
+/// Lets go of images that nothing draws any more.
+priv fn Engine.sweep(mut e: Engine) needs { pf.mac.Objc } {
+    let used: Vec<bool> = Vec.filled(e.images.len(), false)
+    used[WHITE] = true
+    used[BLACK] = true
+    for t in e.items { for s in t.vertex { if s.src is .Image(i) { used[i] = true } }; for s in t.fragment { if s.src is .Image(i) { used[i] = true } } }
+    for d in e.drawn {
+        if d.image != NONE { used[d.image] = true }
+        for f in d.flock { used[f.image] = true; if f.normal != NONE { used[f.normal] = true } }
+        for r in d.rig { used[r.image] = true }
+    }
+    for i in 0..used.len() {
+        if used[i] { continue }
+        let _ = e.by_name.remove(e.images[i].key.clone())
+        for p in e.images[i].pictures { pf.mac.Objc.release(p) }
+        e.images[i].pictures = []
+    }
+}
+
+/// The image of that name, loaded on first use; `NONE` with a warning if it cannot be read.
+priv fn Engine.image(mut e: Engine, name: str, color: bool) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } {
+    let key = if color || name.starts_with("@") { name.clone() } else { "$name#raw" }
+    if e.by_name.lookup(key) is .Some(i) { return i }
+    match try { e.read_image(name, key, color)? } { .Ok(i) => e.keep(i), .Err(x) => { e.warnings.push("texture $name: ${x.msg}"); NONE } }
+}
+
+priv fn Engine.read_image(e: Engine, name: str, key: str, color: bool) -> Image needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let path = "materials/$name.tex"
+    let .Some(read) = e.vfs.with(path) { d => try { tex.decode(d)? } } else { fail Error { msg: "missing file: $path" } }
+    let t = read?
+    if t.kind is .Video { fail Error { msg: "video textures are not drawn yet" } }
+    if t.kind is .Encoded {
+        for i in 0..t.images.len() {
+            let .Some(b) = pf.mac.picture(t.images[i][0].data) else { fail Error { msg: "unreadable picture" } }
+            if i == 0 { t.resize(b.w, b.h) }
+            t.images[i] = [tex.Mip { w: b.w, h: b.h, data: b.pixels }]
+        }
+        t.format = .Rgba8
+    }
+    let pictures: Vec<pf.mac.Id> = []
+    for i in 0..t.images.len() { pictures.push(e.gpu.upload(t, i, color)?) }
+    let seconds: f32 = 0.0
+    for f in t.frames { seconds += f.seconds }
+    Image { key: key.clone(), pictures, res: [t.width.to_f32(), t.height.to_f32(), t.image_width.to_f32(), t.image_height.to_f32()], frames: t.frames.clone(), seconds, sampler: (if t.clamp { 0 } else { 1 }) + (if t.nearest { 2 } else { 0 }) }
+}
+
+/// The program for a shader with these combos, compiled on first use.
+priv fn Engine.program(mut e: Engine, name: str, combos: Map<str, i64>) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let keys = combos.keys()
+    keys.sort()
+    let key = name.clone()
+    for k in keys { key.push("|$k=${combos.lookup(k) ?? 0}") }
+    if (e.programs.find_index { p => p.key == key }) is .Some(i) { return i }
+    let .Some(source) = e.sources.get_view(name) else { fail Error { msg: "missing shader $name" } }
+    let msl = source.build(combos)?
+    let lib = pf.gpu.library(e.gpu.device, msl.text)?
+    msl.text = ""
+    e.programs.push(Program { key, lib, msl, pipelines: [] })
+    e.programs.len() - 1
+}
+
+/// Prepares one draw of a material; the result is its index in `items`.
+priv fn Engine.item(mut e: Engine, m: Material, blend: pf.gpu.Blend, samples: u64, binds: Vec<Bind>, effect: bool) -> u64 needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let from: Vec<Src> = Vec.filled(32, .Unset)
+    if effect { from[0] = .Target(PREVIOUS) }
+    for i in 0..std.num.min(m.textures.len(), 32) {
+        if m.textures[i].is_empty() { continue }
+        if m.textures[i].starts_with("_rt_") { from[i] = .Target(e.target_name(m.textures[i])) } else {
+            let image = e.image(m.textures[i], i == 0)
+            if image != NONE { from[i] = .Image(image) }
+        }
+    }
+    for b in binds { if b.slot < 32 { from[b.slot] = .Target(e.target_name(b.name)) } }
+    if e.sources.get_view(m.shader) is .None { let s = shader.Source.load(e.vfs, m.shader)?; e.sources.insert(m.shader.clone(), s) }
+
+    let combos = m.combos.clone()
+    let defaults: Vec<str> = Vec.filled(32, "")
+    if e.sources.get_view(m.shader) is .Some(s) {
+        for i in 0u64..32 {
+            let .Some(note) = s.textures.get_view(i) else { continue }
+            let combo = json.text(note, "combo", "")
+            if !combo.is_empty() && !(from[i] is .Unset) { combos.insert(combo, 1) }
+            defaults[i] = json.text(note, "default", "")
+        }
+    }
+    if from[0] is .Image(i) && !e.images[i].frames.is_empty() { combos.insert("SPRITESHEET", 1) }
+    let p = e.program(m.shader, combos)?
+
+    // What the shader declares and nothing binds gets the default of its note.
+    let wanted = [t.index for t in e.programs[p].msl.vertex.textures]
+    for t in e.programs[p].msl.fragment.textures { wanted.push(t.index) }
+    for i in wanted {
+        if i >= 32 || !(from[i] is .Unset) { continue }
+        from[i] = if defaults[i].is_empty() { .Image(WHITE) } else if defaults[i].starts_with("_rt_") { .Target(e.target_name(defaults[i])) } else {
+            let image = e.image(defaults[i], i == 0)
+            .Image(if image == NONE { BLACK } else { image })
+        }
+    }
+
+    let pipe = match (e.programs[p].pipelines.find_index { x => x.blend == blend && x.samples == samples }) {
+        .Some(i) => e.programs[p].pipelines[i].id
+        .None => {
+            let id = e.gpu.program(e.programs[p].lib, e.programs[p].msl.attributes, blend, samples)?
+            e.programs[p].pipelines.push(Pipe { blend, samples, id })
+            id
+        }
+    }
+    let msl = e.programs[p].msl
+    let t = Item { pipeline: pipe, vertex: slots(msl.vertex, from), fragment: slots(msl.fragment, from), vs: Vec.filled(msl.vertex.size / 4, 0u32), fs: Vec.filled(msl.fragment.size / 4, 0u32), fills: [], reads_frame: false, moves: false }
+    e.constants(m, msl.vertex, true, mut t.vs, mut t.fills)
+    e.constants(m, msl.fragment, false, mut t.fs, mut t.fills)
+    t.reads_frame = (t.fragment.any { s => s.src is .Target(1) }) || (t.vertex.any { s => s.src is .Target(1) })
+    t.moves = t.fills.any { f => f.what.moves() }
+    e.items.push(move t)
+    e.items.len() - 1
+}
+
+priv fn slots(s: shader.StageInfo, from: Vec<Src>) -> Vec<Slot> { [Slot { index: t.index, slot: t.slot, src: if t.index < 32 { from[t.index] } else { .Image(WHITE) } } for t in s.textures] }
+
+/// Fills a stage's block from the material and the notes in the shader, and lists what the engine
+/// writes each frame.
+priv fn Engine.constants(e: Engine, m: Material, s: shader.StageInfo, vertex: bool, mut block: Vec<u32>, mut fills: Vec<Fill>) {
+    let .Some(source) = e.sources.get_view(m.shader) else { return }
+    for u in s.uniforms {
+        if live(u.name) is .Some(what) { fills.push(Fill { vertex, hole: hole(u), what }); continue }
+        let v: Vec<f32> = []
+        if source.uniforms.get_view(u.name) is .Some(note) {
+            let key = std.text.ascii_lower_str(json.text(note, "material", ""))
+            let set = false
+            if !key.is_empty() { for k in m.constants.keys_view() { if !set && std.text.ascii_lower_str(k) == key && m.constants.get_view(k) is .Some(b) { v = json.floats(b.get(e.props)); set = true } } }
+            if !set { v = json.floats(json.at(note, "default")) }
+        }
+        if v.is_empty() && u.name == "g_Brightness" { v.push(1.0) }
+        hole(u).put(mut block, v)
+    }
+}
+
+/// Whether anything can change from one frame to the next.
+pub fn Engine.is_animated(e: Engine) -> bool {
+    if e.look.shift is .Some(_) || e.look.shake is .Some(_) { return true }
+    if (e.items.any { t => t.moves }) { return true }
+    e.drawn.any { d => !d.flock.is_empty() || (d.rig.any { r => !r.playing.is_empty() }) || (d.image != NONE && e.images[d.image].frames.len() > 1) }
+}
+
+// Drawing.
+
+/// What one draw needs to know about its layer and target.
+@derive(Copy)
+priv struct Ctx { mvp: mat.M4, model: mat.M4, view: mat.M4, screen: mat.M4, target: [f32; 2], size: [f32; 2], color: [f32; 3], alpha: f32, scale: [f32; 2] = [1.0, 1.0], whole: bool = false }
+
+/// The scene's own render target. Its pass opens at the first draw, so a stretch of effects with
+/// nothing between them costs none.
+priv struct Stage { cb: pf.mac.Id, target: pf.gpu.Target, msaa: Option<pf.mac.Id>, enc: Option<pf.mac.Id> = .None, clear: Option<pf.gpu.Color>, copied: bool = false }
+
+priv fn Stage.open(mut s: Stage) -> pf.mac.Id needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    s.copied = false
+    if s.enc is .Some(e) { return e }
+    let e = pf.gpu.begin(s.cb, s.target.t, s.msaa, s.clear)?
+    s.clear = .None
+    s.enc = .Some(e)
+    e
+}
+priv fn Stage.close(mut s: Stage) needs { pf.gpu.Metal } { if s.enc is .Some(e) { pf.gpu.Metal.end(e); s.enc = .None } }
+
+/// Makes the picture so far readable as `_rt_FullFrameBuffer`; skipped while the last copy is good.
+priv fn Engine.copy_frame(mut e: Engine, mut s: Stage) needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    if s.copied { return }
+    if s.clear is .Some(_) { let _ = s.open()? }
+    s.close()
+    let copy = match e.named[FRAME] { .Some(t) => t, .None => e.pool.take(e.gpu, s.target.w, s.target.h)? }
+    e.named[FRAME] = .Some(copy)
+    blit(s.cb, s.target.t, copy.t)?
+    s.copied = true
+}
+
+priv fn blit(cb: pf.mac.Id, from_: pf.mac.Id, to: pf.mac.Id) needs { pf.gpu.Metal } fails { Error } {
+    let .Some(b) = pf.gpu.Metal.blit(cb) else { fail Error { msg: "metal: no blit encoder" } }
+    pf.gpu.Metal.copy(b, from_, to)
+    pf.gpu.Metal.end(b)
+}
+
+/// Whether some layer reads the screen, which a drawable must allow.
+pub fn Engine.reads_frame(e: Engine) -> bool { (e.items.any { t => t.reads_frame }) || (e.drawn.any { d => d.flock.any { f => f.normal != NONE } }) }
+
+/// The visible part of the design: left, right, top, bottom.
+priv fn Engine.view(e: Engine, tw: f32, th: f32) -> [f32; 4] {
+    let (w, h) = (e.scene.width, e.scene.height)
+    let (x, y) = (tw / w, th / h)
+    let (vw, vh) = match e.fit {
+        .Fill => { let s = std.f32.max(x, y); (tw / s, th / s) }
+        .Fit | .Blurred => { let s = std.f32.min(x, y); (tw / s, th / s) }
+        .Stretch => (w, h)
+        .Unscaled => (tw, th)
+    }
+    let z = e.magnify()
+    let (vw, vh) = (vw / z, vh / z)
+    let cx = w / 2.0 - e.pan[0] * vw + e.shake[0]
+    let cy = h / 2.0 - e.pan[1] * vh + e.shake[1]
+    [cx - vw / 2.0, cx + vw / 2.0, cy - vh / 2.0, cy + vh / 2.0]
+}
+priv fn Engine.magnify(e: Engine) -> f32 { std.f32.max(e.zoom, 0.05) * (if e.fit is .Fill && e.look.shift is .Some(_) { PARALLAX_ZOOM } else { 1.0 }) }
+
+/// Where the design lands on the target in blurred-fit mode: x, y, width, height.
+priv fn Engine.content(e: Engine, tw: f32, th: f32) -> [f32; 4] {
+    let s = std.f32.min(tw / e.scene.width, th / e.scene.height) * e.magnify()
+    let (w, h) = (e.scene.width * s, e.scene.height * s)
+    [tw / 2.0 + e.pan[0] * tw - w / 2.0, th / 2.0 + e.pan[1] * th - h / 2.0, w, h]
+}
+
+/// Moves what follows the pointer, the camera shake or a skeleton.
+priv fn Engine.follow(mut e: Engine, now: Input) {
+    e.drift = match e.look.shift {
+        // shortcut: direction and scale follow the formula the format's authors use, not measured
+        // against Wallpaper Engine; compare side by side and adjust if they differ.
+        .Some(p) => { let k = -p.amount * p.influence * e.scene.width; [(now.parallax[0] - 0.5) * k, (now.parallax[1] - 0.5) * k] }
+        .None => [0.0, 0.0]
+    }
+    e.shake = match e.look.shake { .Some(s) => [sway(s, now.time, 0.0, e.scene.width), sway(s, now.time, 1.7, e.scene.width)], .None => [0.0, 0.0] }
+    for i in 0..e.drawn.len() { for r in mut e.drawn[i].rig { r.pose = r.puppet.pose(r.playing, now.time) } }
+    for i in 0..e.nodes.len() {
+        let p = e.nodes[i].parent
+        if p == NONE || e.scene.layers[i].attachment.is_empty() { continue }
+        for r in e.drawn[p].rig { e.nodes[i].mount = r.puppet.attachment(e.scene.layers[i].attachment, r.pose) }
+    }
+    let all = e.look.shift is .Some(_)
+    for i in 0..e.drawn.len() {
+        if e.drawn[i].spot is .Some(s) && (all || e.nodes[i].follows) { e.drawn[i].spot = .Some(Spot { world: e.world(i, 0), ..s }) }
+    }
+}
+
+// shortcut: magnitude (amplitude x 1% of the scene) and the noise shape are a guess, not measured
+// against Wallpaper Engine; tune against a scene that enables the shake.
+priv fn sway(s: [f32; 3], time: f32, phase: f32, extent: f32) -> f32 {
+    let t = time * s[2]
+    let smooth = std.f32.sin(t * 0.9 + phase) + 0.6 * std.f32.sin(t * 1.7 + phase * 2.3)
+    (smooth + std.f32.clamp(s[1], 0.0, 4.0) * 0.25 * std.f32.sin(t * 4.1 + phase * 3.1)) / 1.6 * s[0] * 0.01 * extent
+}
+
+/// Draws a frame into `target`, a texture of that size.
+pub fn Engine.encode(mut e: Engine, cb: pf.mac.Id, target: pf.gpu.Target, now: Input) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg } fails { Error } {
+    let (tw, th) = (target.w.to_f32(), target.h.to_f32())
+    e.follow(now)
+    if e.samples > 1 {
+        if e.msaa is .Some(m) && (m.w != target.w || m.h != target.h) { pf.mac.Objc.release(m.t); e.msaa = .None }
+        if e.msaa is .None { e.msaa = .Some(pf.gpu.Target { t: e.gpu.target(target.w, target.h, e.samples)?, w: target.w, h: target.h }) }
+    }
+    let v = e.view(tw, th)
+    let view = mat.IDENTITY
+    view.m[0] = 2.0 / (v[1] - v[0]); view.m[5] = 2.0 / (v[2] - v[3]); view.m[10] = 0.0
+    view.m[12] = -(v[1] + v[0]) / (v[1] - v[0]); view.m[13] = -(v[2] + v[3]) / (v[2] - v[3]); view.m[14] = 0.5
+    // Screen pixels per design unit.
+    let zoom = tw / std.f32.max(v[1] - v[0], 0.001)
+    // Bars beside the picture are filled with a blurred copy of it, so the scene goes to a texture
+    // first; bloom needs that too.
+    let c = e.content(tw, th)
+    let blurred = e.fit is .Blurred && (c[0] > 0.5 || c[1] > 0.5 || c[0] + c[2] < tw - 0.5 || c[1] + c[3] < th - 0.5)
+    let aside = blurred || e.look.bloom is .Some(_)
+    let into = if aside { e.pool.take(e.gpu, target.w, target.h)? } else { target }
+    let k = e.look.clear
+    let s = Stage { cb, target: into, msaa: match e.msaa { .Some(m) => .Some(m.t), .None => .None }, clear: .Some(pf.gpu.Color { r: k[0].to_f64(), g: k[1].to_f64(), b: k[2].to_f64(), a: 1.0 }) }
+    let f = Shot { view, zoom, now, day: seconds_today() / 86400.0, target: [tw, th], pointer: [v[0] + now.pointer[0] * (v[1] - v[0]), v[2] + now.pointer[1] * (v[3] - v[2])] }
+    for i in 0..e.sampled.len() { let b = e.sampled[i]; e.show(b.scale.to_u64(), b.name, f, mut s)? }
+    for i in 0..e.drawn.len() { if e.drawn[i].shown { e.show(i, NONE, f, mut s)? } }
+    if s.clear is .Some(_) { let _ = s.open()? }
+    s.close()
+
+    if e.look.bloom is .Some(b) {
+        let glow = e.bloom(cb, into, b)?
+        let enc = pf.gpu.begin(cb, into.t, .None, .None)?
+        picture(mut e.gpu, enc, glow.t, 0, .Additive, 1, WHOLE, [0.0, 0.0, 1.0, 1.0], b.tint, 1.0)?
+        pf.gpu.Metal.end(enc)
+        e.pool.give(glow)
+    }
+    if aside {
+        if blurred {
+            let part = [c[0] / tw, c[1] / th, c[2] / tw, c[3] / th]
+            let back = e.blurred(cb, into, part)?
+            let enc = pf.gpu.begin(cb, target.t, .None, .Some(pf.gpu.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }))?
+            picture(mut e.gpu, enc, back.t, 0, .Normal, 1, WHOLE, cover(c[2] / c[3], tw / th), [1.0, 1.0, 1.0], 1.0)?
+            let place = scaled(moved(WHOLE, part[0] + part[2] / 2.0 - 0.5, part[1] + part[3] / 2.0 - 0.5), part[2], part[3])
+            picture(mut e.gpu, enc, into.t, 0, .Normal, 1, place, [part[0], part[1], part[0] + part[2], part[1] + part[3]], [1.0, 1.0, 1.0], 1.0)?
+            pf.gpu.Metal.end(enc)
+            e.pool.give(back)
+        } else {
+            let enc = pf.gpu.begin(cb, target.t, .None, .None)?
+            picture(mut e.gpu, enc, into.t, 0, .Disabled, 1, WHOLE, [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0], 1.0)?
+            pf.gpu.Metal.end(enc)
+        }
+        e.pool.give(into)
+    }
+    for i in 0..e.named.len() { if e.named[i] is .Some(t) { e.pool.give(t); e.named[i] = .None } }
+    e.pool.end_frame()
+    // The picture is shown at another scale than its texts were drawn for: draw those again.
+    let sized = e.text_scale > 0.0 && zoom / e.text_scale >= 0.75 && zoom / e.text_scale <= 1.34
+    if !sized { e.text_scale = zoom; e.rewrite() }
+}
+
+/// Seconds since local midnight.
+priv fn seconds_today() -> f32 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let s = t.ns / 1_000_000_000 + (std.sys.Clock.zone_offset(t) ?? 0)
+    (s - s.div_floor(86_400) * 86_400).to_f32()
+}
+
+/// What all layers of a frame share.
+@derive(Copy)
+priv struct Shot { view: mat.M4, zoom: f32, now: Input, day: f32, target: [f32; 2], pointer: [f32; 2] }
+
+/// Draws one layer: to the screen, or with a `name` only into that buffer for others to sample.
+priv fn Engine.show(mut e: Engine, i: u64, name: u64, f: Shot, mut s: Stage) needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let aside = name != NONE
+    if !aside && !e.drawn[i].flock.is_empty() {
+        if e.drawn[i].flock[0].normal != NONE { e.copy_frame(mut s)? }
+        e.draw_flock(i, f, mut s)?
+    }
+    let .Some(spot) = e.drawn[i].spot else { return }
+    let (base, base_fx, image) = (e.drawn[i].base, e.drawn[i].base_fx, e.drawn[i].image)
+    if base == NONE && image == NONE { return }
+    let world = moved(spot.world, spot.anchor[0], spot.anchor[1])
+    let size = spot.size
+    // A puppet may reach past its box, and is not clipped there: its quad spans both. `mid` is that
+    // span's centre in puppet units.
+    let mid: [f32; 2] = [0.0, 0.0]
+    let rigged = false
+    if !e.drawn[i].rig.is_empty() {
+        rigged = true
+        let b = e.drawn[i].rig[0].puppet.bounds
+        if b[0] <= b[2] {
+            let (x0, y0) = (std.f32.min(b[0], -size[0] / 2.0), std.f32.min(b[1], -size[1] / 2.0))
+            let (x1, y1) = (std.f32.max(b[2], size[0] / 2.0), std.f32.max(b[3], size[1] / 2.0))
+            mid = [(x0 + x1) / 2.0, (y0 + y1) / 2.0]
+            size = [x1 - x0, y1 - y0]
+            world = moved(world, mid[0], -mid[1])
+        }
+    }
+    let model = match e.drawn[i].text {
+        // The bitmap's place is measured from the box's top left corner.
+        .Some(t) => { if t[2] <= 0.0 { return }; scaled(moved(world, t[0] - size[0] / 2.0 + t[2] / 2.0, t[1] - size[1] / 2.0 + t[3] / 2.0), t[2], t[3]) }
+        .None => scaled(world, size[0], size[1])
+    }
+    let mvp = mul(f.view, model)
+    let x = Ctx { mvp, model, view: f.view, screen: mvp, target: f.target, size, color: spot.color, alpha: spot.alpha }
+    if !rigged && outside(mvp) { return }
+    let uv = if image == NONE { [1.0f32, 1.0] } else { let r = e.images[image].res; [r[2] / std.f32.max(r[0], 1.0), r[3] / std.f32.max(r[1], 1.0)] }
+    // Effects never need more detail than the screen shows; each axis has its own scale.
+    let k = stretch(world)
+    let k = [std.f32.clamp(f.zoom * k[0], 0.05, 1.0), std.f32.clamp(f.zoom * k[1], 0.05, 1.0)]
+    let (w, h) = (std.f32.max(std.f32.round(size[0] * k[0]), 1.0).to_u64(), std.f32.max(std.f32.round(size[1] * k[1]), 1.0).to_u64())
+
+    if e.drawn[i].chains.is_empty() || base_fx == NONE {
+        if aside {
+            if image == NONE { return }
+            s.close()
+            let out = e.pool.take(e.gpu, w, h)?
+            let enc = pf.gpu.begin(s.cb, out.t, .None, .Some(CLEAR))?
+            picture(mut e.gpu, enc, e.images[image].pictures[0], e.images[image].sampler, .Disabled, 1, WHOLE, [0.0, 0.0, uv[0], uv[1]], [1.0, 1.0, 1.0], 1.0)?
+            pf.gpu.Metal.end(enc)
+            e.publish(name, out)
+            return
+        }
+        // Without effects a compose layer would only redraw what is behind it.
+        if spot.compose { return }
+        if base != NONE && e.items[base].reads_frame && !rigged { e.copy_frame(mut s)? }
+        let enc = s.open()?
+        if rigged {
+            let y = Ctx { mvp: mul(f.view, scaled(moved(world, -mid[0], mid[1]), 1.0, -1.0)), ..x }
+            e.draw_rig(enc, i, y, e.samples)?
+        } else if base != NONE && e.drawn[i].chains.is_empty() {
+            draw(e.gpu, e.images, e.named, e.audio, mut e.items[base], enc, x, uv, f, .None, .None)
+        } else if image != NONE {
+            picture(mut e.gpu, enc, e.images[image].pictures[0], e.images[image].sampler, e.drawn[i].blend, e.samples, x.mvp, [0.0, 0.0, uv[0], uv[1]], x.color, x.alpha)?
+        }
+        return
+    }
+
+    if !aside && e.drawn[i].kept is .Some(t) {
+        if t.w == w && t.h == h {
+            let enc = s.open()?
+            picture(mut e.gpu, enc, t.t, 0, e.drawn[i].blend, e.samples, x.mvp, [0.0, 0.0, 1.0, 1.0], x.color, x.alpha)?
+            return
+        }
+        e.pool.give(t)
+        e.drawn[i].kept = .None
+    }
+    // Base into a buffer, then each pass from it into the next one.
+    let reads = e.items[base_fx].reads_frame
+    for c in e.drawn[i].chains { for p in c.steps { if e.items[p.item].reads_frame { reads = true } } }
+    if reads { e.copy_frame(mut s)? }
+    s.close()
+    let last = e.pool.take(e.gpu, w, h)?
+    // Only where the layer can show, plus a margin for effects that sample a little way off. A kept
+    // result needs all of it, as the view may change.
+    let clip: [f32; 4] = if rigged || e.drawn[i].still { [0.0, 0.0, 1.0, 1.0] } else { shown(mvp, 1.25) }
+    let y = Ctx { mvp: WHOLE, model: mat.IDENTITY, view: mat.IDENTITY, target: size, alpha: 1.0, scale: k, whole: true, ..x }
+    let enc = pf.gpu.begin(s.cb, last.t, .None, .Some(CLEAR))?
+    scissor(enc, last, clip)
+    if rigged {
+        let into = moved(scaled(WHOLE, 1.0 / std.f32.max(size[0], 1.0), -1.0 / std.f32.max(size[1], 1.0)), -mid[0], -mid[1])
+        e.draw_rig(enc, i, Ctx { mvp: into, color: [1.0, 1.0, 1.0], alpha: 1.0, ..x }, 1)?
+    } else {
+        // A compose layer samples the screen behind it, so it keeps its real placement.
+        draw(e.gpu, e.images, e.named, e.audio, mut e.items[base_fx], enc, Ctx { color: [1.0, 1.0, 1.0], ..(if spot.compose { x } else { y }) }, uv, f, .None, .None)
+    }
+    pf.gpu.Metal.end(enc)
+    for ci in 0..e.drawn[i].chains.len() {
+        for bi in 0..e.drawn[i].chains[ci].buffers.len() {
+            let b = e.drawn[i].chains[ci].buffers[bi]
+            let t = e.pool.take(e.gpu, std.f32.max(w.to_f32() / b.scale, 1.0).to_u64(), std.f32.max(h.to_f32() / b.scale, 1.0).to_u64())?
+            e.publish(b.name, t)
+        }
+        for si in 0..e.drawn[i].chains[ci].steps.len() {
+            let p = e.drawn[i].chains[ci].steps[si]
+            let out = if p.target == NONE { e.pool.take(e.gpu, w, h)? } else {
+                let .Some(t) = e.named[p.target] else { fail Error { msg: "effect writes an unknown buffer" } }
+                t
+            }
+            let enc = pf.gpu.begin(s.cb, out.t, .None, .Some(CLEAR))?
+            scissor(enc, out, clip)
+            draw(e.gpu, e.images, e.named, e.audio, mut e.items[p.item], enc, Ctx { target: [out.w.to_f32() / k[0], out.h.to_f32() / k[1]], ..y }, [1.0, 1.0], f, .Some(last), .None)
+            pf.gpu.Metal.end(enc)
+            if p.target == NONE { e.pool.give(last); last = out }
+        }
+        for bi in 0..e.drawn[i].chains[ci].buffers.len() {
+            let n = e.drawn[i].chains[ci].buffers[bi].name
+            if e.named[n] is .Some(t) { e.pool.give(t); e.named[n] = .None }
+        }
+    }
+    if aside { e.publish(name, last); return }
+    // With a colour blend mode the layer's own shader blends the result with the screen. A compose
+    // layer's shader covers the whole target, so its result goes into the layer's box instead.
+    if e.items[base].reads_frame && !spot.compose {
+        e.copy_frame(mut s)?
+        let enc = s.open()?
+        draw(e.gpu, e.images, e.named, e.audio, mut e.items[base], enc, x, [1.0, 1.0], f, .None, .Some(last))
+    } else {
+        let enc = s.open()?
+        picture(mut e.gpu, enc, last.t, 0, e.drawn[i].blend, e.samples, x.mvp, [0.0, 0.0, 1.0, 1.0], x.color, x.alpha)?
+    }
+    if e.drawn[i].still { e.drawn[i].kept = .Some(last) } else { e.pool.give(last) }
+}
+
+priv const CLEAR: pf.gpu.Color = pf.gpu.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+priv fn Engine.publish(mut e: Engine, name: u64, t: pf.gpu.Target) {
+    if e.named[name] is .Some(old) { e.pool.give(old) }
+    e.named[name] = .Some(t)
+}
+
+/// A texture as a draw sees it.
+@derive(Copy)
+priv struct Sampled { t: pf.mac.Id, sampler: u64, res: [f32; 4] }
+
+priv fn bind(images: Vec<Image>, named: Vec<Option<pf.gpu.Target>>, s: Slot, x: Ctx, time: f32, last: Option<pf.gpu.Target>, first: Option<pf.gpu.Target>) -> Sampled {
+    if s.index == 0 && first is .Some(t) { return native(t, [1.0, 1.0]) }
+    match s.src {
+        .Image(i) => {
+            let at = if s.index == 0 && !images[i].frames.is_empty() { std.num.min(images[i].frame(time).image, images[i].pictures.len() - 1) } else { 0 }
+            Sampled { t: images[i].pictures[at], sampler: images[i].sampler, res: images[i].res }
+        }
+        .Target(n) => {
+            // The screen copy is real size; effect buffers report the size they stand for.
+            match (if n == PREVIOUS { last } else { named[n] }) { .Some(t) => native(t, if n == FRAME { [1.0, 1.0] } else { x.scale }), .None => Sampled { t: images[BLACK].pictures[0], sampler: 0, res: [1.0, 1.0, 1.0, 1.0] } }
+        }
+        .Unset => Sampled { t: images[WHITE].pictures[0], sampler: 0, res: [1.0, 1.0, 1.0, 1.0] }
+    }
+}
+
+priv fn native(t: pf.gpu.Target, k: [f32; 2]) -> Sampled { let (w, h) = (t.w.to_f32() / k[0], t.h.to_f32() / k[1]); Sampled { t: t.t, sampler: 0, res: [w, h, w, h] } }
+
+/// Draws a quad with a scene shader. `last` is the effect chain's previous result, `first` replaces
+/// texture 0.
+priv fn draw(g: pf.gpu.Gpu, images: Vec<Image>, named: Vec<Option<pf.gpu.Target>>, audio: [Vec<f32>; 2], mut t: Item, enc: pf.mac.Id, x: Ctx, uv: [f32; 2], f: Shot, last: Option<pf.gpu.Target>, first: Option<pf.gpu.Target>) needs { pf.gpu.Metal, pf.mac.Objc } {
+    pf.gpu.Metal.set_pipeline(enc, t.pipeline)
+    let res: [[f32; 4]; 32] = [[1.0; 4]; 32]
+    for s in t.vertex {
+        let b = bind(images, named, s, x, f.now.time, last, first)
+        if s.index < 32 { res[s.index] = b.res }
+        pf.gpu.Metal.vertex_texture(enc, b.t, s.slot)
+        pf.gpu.Metal.vertex_sampler(enc, g.samplers[b.sampler], std.num.min(s.slot, 15))
+    }
+    let sheet: Option<(tex.Frame, [f32; 4])> = .None
+    for s in t.fragment {
+        let b = bind(images, named, s, x, f.now.time, last, first)
+        if s.index < 32 { res[s.index] = b.res }
+        if s.index == 0 && first is .None && s.src is .Image(i) && !images[i].frames.is_empty() { sheet = .Some((images[i].frame(f.now.time), b.res)) }
+        pf.gpu.Metal.fragment_texture(enc, b.t, s.slot)
+        pf.gpu.Metal.fragment_sampler(enc, g.samplers[b.sampler], std.num.min(s.slot, 15))
+    }
+    // Some effect shaders skip the matrix and take the position as clip space, so a whole-target
+    // quad is given in clip space with an identity matrix.
+    let mvp = if x.whole { mat.IDENTITY } else { x.mvp }
+    for i in 0..t.fills.len() {
+        let l = t.fills[i]
+        // Rows of 1 to 16 values; unused ones are cut off below.
+        let (v, n): ([f32; 16], u64) = match l.what {
+            .Mvp => (mvp.m, 16)
+            .Model => (x.model.m, 16)
+            .ModelInverse => (undo(x.model).m, 16)
+            .ViewProjection => (x.view.m, 16)
+            // In an effect pass the pointer is brought back into the layer: into its pixels (y up,
+            // centred) here, into its [-1, 1] square below.
+            .MvpInverse => (undo(if x.whole { scaled(x.screen, 1.0 / std.f32.max(x.size[0], 0.001), -1.0 / std.f32.max(x.size[1], 0.001)) } else { mvp }).m, 16)
+            .TexProjectionInverse => ((if x.whole { undo(scaled(x.screen, 0.5, -0.5)) } else { mat.IDENTITY }).m, 16)
+            .Identity => (mat.IDENTITY.m, 16)
+            .Time => (row(f.now.time, 0.0, 0.0, 0.0), 1)
+            .FrameTime => (row(f.now.dt, 0.0, 0.0, 0.0), 1)
+            .DayTime => (row(f.day, 0.0, 0.0, 0.0), 1)
+            .Screen => (row(x.target[0], x.target[1], x.target[0] / std.f32.max(x.target[1], 1.0), 0.0), 3)
+            .Pointer => (row(f.now.pointer[0], f.now.pointer[1], 0.0, 0.0), 2)
+            .Parallax => (row(f.now.parallax[0], f.now.parallax[1], 0.0, 0.0), 2)
+            .Resolution(k) => { let r = if k < 32 { res[k] } else { [1.0f32; 4] }; (row(r[0], r[1], r[2], r[3]), 4) }
+            .Texel(k) => { let r = if k < 32 { res[k] } else { [1.0f32; 4] }; (row(1.0 / std.f32.max(r[0], 1.0), 1.0 / std.f32.max(r[1], 1.0), r[0], r[1]), 4) }
+            .TexelSize => (row(1.0 / std.f32.max(x.target[0], 1.0), 1.0 / std.f32.max(x.target[1], 1.0), 0.0, 0.0), 2)
+            .TexelHalf => (row(0.5 / std.f32.max(x.target[0], 1.0), 0.5 / std.f32.max(x.target[1], 1.0), 0.0, 0.0), 2)
+            .Color4 => (row(x.color[0], x.color[1], x.color[2], x.alpha), 4)
+            .Color3 => (row(x.color[0], x.color[1], x.color[2], 0.0), 3)
+            .Alpha => (row(x.alpha, 0.0, 0.0, 0.0), 1)
+            .SpriteRotation => match sheet { .Some((a, r)) => (row(a.wx / r[0], a.wy / r[1], a.hx / r[0], a.hy / r[1]), 4), .None => (row(1.0, 0.0, 0.0, 1.0), 4) }
+            .SpriteMove => match sheet { .Some((a, r)) => (row(a.x / r[0], a.y / r[1], 0.0, 0.0), 2), .None => (row(0.0, 0.0, 0.0, 0.0), 2) }
+            .Audio { right, n } => {
+                let bars = bands(audio[if right { 1 } else { 0 }], n)
+                if l.vertex { l.hole.put(mut t.vs, bars) } else { l.hole.put(mut t.fs, bars) }
+                continue
+            }
+        }
+        if l.vertex { l.hole.put(mut t.vs, v[0..n]) } else { l.hole.put(mut t.fs, v[0..n]) }
+    }
+    g.words(enc, true, t.vs, 0)
+    g.words(enc, false, t.fs, 0)
+    quad(enc, if x.whole { 1.0 } else { 0.5 }, x.whole, [0.0, 0.0, uv[0], uv[1]])
+}
+
+priv fn row(a: f32, b: f32, c: f32, d: f32) -> [f32; 16] { [a, b, c, d, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+
+/// The spectrum in `n` bands.
+pub fn bands(src: Vec<f32>, n: u64) -> Vec<f32> {
+    let m = src.len()
+    if m == 0 { return Vec.filled(n, 0.0) }
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let from = i * m / n
+        let to = std.num.min(std.num.max((i + 1) * m / n, from + 1), m)
+        let sum: f32 = 0.0
+        for k in from..to { sum += src[k] }
+        out.push(sum / (to - from).to_f32())
+    }
+    out
+}
+
+/// A strip of two triangles, `r` its texture corners; clip space has y up, design space y down.
+priv fn quad(enc: pf.mac.Id, half: f32, up: bool, r: [f32; 4]) needs { pf.gpu.Metal } {
+    let b = if up { -half } else { half }
+    pf.gpu.Metal.vertex_floats(enc, [-half, b, 0.0, r[0], r[3], half, b, 0.0, r[2], r[3], -half, -b, 0.0, r[0], r[1], half, -b, 0.0, r[2], r[1]], 80, pf.gpu.VERTEX_SLOT)
+    pf.gpu.Metal.draw(enc, pf.gpu.STRIP, 0, 4)
+}
+
+/// Draws a texture, or the part `r` of it, tinted.
+priv fn picture(mut g: pf.gpu.Gpu, enc: pf.mac.Id, t: pf.mac.Id, sampler: u64, blend: pf.gpu.Blend, samples: u64, mvp: mat.M4, r: [f32; 4], color: [f32; 3], alpha: f32) needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    pf.gpu.Metal.set_pipeline(enc, g.own(.Composite, blend, samples)?)
+    let u: [f32; 20] = [0.0; 20]
+    for i in 0u64..16 { u[i] = mvp.m[i] }
+    u[16] = color[0]; u[17] = color[1]; u[18] = color[2]; u[19] = alpha
+    pf.gpu.Metal.vertex_floats(enc, u, 80, 0)
+    pf.gpu.Metal.fragment_floats(enc, u, 80, 0)
+    pf.gpu.Metal.fragment_texture(enc, t, 0)
+    pf.gpu.Metal.fragment_sampler(enc, g.samplers[sampler], 0)
+    quad(enc, 0.5, false, r)
+}
+
+priv fn Engine.draw_flock(mut e: Engine, i: u64, f: Shot, mut s: Stage) needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let world = e.world(i, 0)
+    let c = e.scene.layers[i].color.vec3(e.props, [1.0, 1.0, 1.0])
+    let b = e.scene.layers[i].brightness
+    let alpha = e.scene.layers[i].alpha.num(e.props, 1.0)
+    e.sprites.clear()
+    for k in mut e.drawn[i].flock {
+        // Control points live in the system's own space, y up.
+        let p = undo(world)
+        let p = at(p, f.pointer[0], f.pointer[1])
+        k.sim.set_pointer(p[0], -p[1])
+        k.sim.seek(f.now.time)
+        k.sim.sprites(e.images[k.image].frames, e.images[k.image].res, [c[0] * b, c[1] * b, c[2] * b], alpha, mut e.sprites)
+    }
+    if e.sprites.is_empty() { return }
+    let k = e.drawn[i].flock[0]
+    let bent: Option<pf.gpu.Target> = if k.normal == NONE { .None } else { e.named[FRAME] }
+    let enc = s.open()?
+    pf.gpu.Metal.set_pipeline(enc, e.gpu.own(if bent is .Some(_) { .Refract } else { .Particle }, k.blend, e.samples)?)
+    pf.gpu.Metal.vertex_floats(enc, mul(f.view, world).m, 64, 0)
+    e.gpu.floats(enc, true, e.sprites, pf.gpu.VERTEX_SLOT)
+    let a = e.images[k.image].res
+    if bent is .Some(t) {
+        let n = e.images[k.normal].res
+        let cell: [f32; 2] = if e.images[k.image].frames.is_empty() { [1.0, 1.0] } else { let c = e.images[k.image].frames[0]; [std.f32.hypot(c.wx, c.wy) / std.f32.max(a[0], 1.0), std.f32.hypot(c.hx, c.hy) / std.f32.max(a[1], 1.0)] }
+        pf.gpu.Metal.fragment_floats(enc, [a[0] / std.f32.max(n[0], 1.0), a[1] / std.f32.max(n[1], 1.0), cell[0], cell[1]], 16, 0)
+        pf.gpu.Metal.fragment_texture(enc, e.images[k.normal].pictures[0], 1)
+        pf.gpu.Metal.fragment_texture(enc, t.t, 2)
+    }
+    pf.gpu.Metal.fragment_texture(enc, e.images[k.image].pictures[0], 0)
+    pf.gpu.Metal.fragment_sampler(enc, e.gpu.samplers[e.images[k.image].sampler], 0)
+    pf.gpu.Metal.draw_many(enc, pf.gpu.STRIP, 0, 4, e.sprites.len() / particles.SPRITE)
+}
+
+priv fn Engine.draw_rig(mut e: Engine, enc: pf.mac.Id, i: u64, x: Ctx, samples: u64) needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let r = e.drawn[i].rig[0]
+    let bones: Vec<f32> = Vec.with_capacity(r.pose.len() * 16)
+    for b in 0..r.pose.len() { for v in mat.mul(r.puppet.inverse[b], r.pose[b]).m { bones.push(v) } }
+    pf.gpu.Metal.set_pipeline(enc, e.gpu.own(.Puppet, r.blend, samples)?)
+    let u: [f32; 20] = [0.0; 20]
+    for k in 0u64..16 { u[k] = x.mvp.m[k] }
+    u[16] = x.color[0]; u[17] = x.color[1]; u[18] = x.color[2]; u[19] = x.alpha
+    pf.gpu.Metal.vertex_floats(enc, u, 80, 0)
+    e.gpu.floats(enc, true, bones, 1)
+    pf.gpu.Metal.vertex_buffer(enc, r.vertices, 0, pf.gpu.VERTEX_SLOT)
+    pf.gpu.Metal.fragment_texture(enc, e.images[r.image].pictures[0], 0)
+    pf.gpu.Metal.fragment_sampler(enc, e.gpu.samplers[e.images[r.image].sampler], 0)
+    pf.gpu.Metal.draw_indexed(enc, pf.gpu.TRIANGLES, r.puppet.indices.len() / 2, 0, r.indices, 0)
+}
+
+/// One pass of blur (`dir` is the step) or of the bright filter (`dir` is a texel) into a new target.
+priv fn Engine.pass(mut e: Engine, cb: pf.mac.Id, own: pf.gpu.Own, src: pf.gpu.Target, r: [f32; 4], dir: [f32; 2], tone: [f32; 2], w: u64, h: u64) -> pf.gpu.Target needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let out = e.pool.take(e.gpu, w, h)?
+    let enc = pf.gpu.begin(cb, out.t, .None, .Some(CLEAR))?
+    pf.gpu.Metal.set_pipeline(enc, e.gpu.own(own, .Disabled, 1)?)
+    let u: [f32; 24] = [0.0; 24]
+    for i in 0u64..16 { u[i] = WHOLE.m[i] }
+    for i in 0u64..4 { u[16 + i] = r[i] }
+    u[20] = dir[0]; u[21] = dir[1]; u[22] = tone[0]; u[23] = tone[1]
+    pf.gpu.Metal.vertex_floats(enc, u, 96, 0)
+    pf.gpu.Metal.fragment_floats(enc, u, 96, 0)
+    pf.gpu.Metal.fragment_texture(enc, src.t, 0)
+    pf.gpu.Metal.fragment_sampler(enc, e.gpu.samplers[0], 0)
+    quad(enc, 0.5, false, [0.0, 0.0, 1.0, 1.0])
+    pf.gpu.Metal.end(enc)
+    out
+}
+
+/// Blurs along both axes at each radius; takes `t` and gives the result.
+priv fn Engine.soften(mut e: Engine, cb: pf.mac.Id, t: pf.gpu.Target, radii: [f32; 2]) -> pf.gpu.Target needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let cur = t
+    for r in radii {
+        for d in [[r / t.w.to_f32(), 0.0], [0.0, r / t.h.to_f32()]] {
+            let next = e.pass(cb, .Blur, cur, [0.0, 0.0, 1.0, 1.0], d, [0.0, 0.0], t.w, t.h)?
+            e.pool.give(cur)
+            cur = next
+        }
+    }
+    cur
+}
+
+priv fn Engine.bloom(mut e: Engine, cb: pf.mac.Id, src: pf.gpu.Target, b: Bloom) -> pf.gpu.Target needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let bright = e.pass(cb, .Bright, src, [0.0, 0.0, 1.0, 1.0], [1.0 / src.w.to_f32(), 1.0 / src.h.to_f32()], [b.threshold, b.strength], src.w / 4, src.h / 4)?
+    e.soften(cb, bright, [1.0, 2.5])?
+}
+
+/// The part `r` of a picture, a sixteenth of the size and blurred.
+priv fn Engine.blurred(mut e: Engine, cb: pf.mac.Id, src: pf.gpu.Target, r: [f32; 4]) -> pf.gpu.Target needs { pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let cur = src
+    let area = r
+    let (w, h) = (std.f32.round(src.w.to_f32() * r[2]).to_u64(), std.f32.round(src.h.to_f32() * r[3]).to_u64())
+    for i in 0u64..4 {
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+        let next = e.pass(cb, .Bright, cur, area, [1.0 / cur.w.to_f32(), 1.0 / cur.h.to_f32()], [0.0, 1.0], w, h)?
+        if i > 0 { e.pool.give(cur) }
+        cur = next
+        area = [0.0, 0.0, 1.0, 1.0]
+    }
+    e.soften(cb, cur, [1.0, 2.0])?
+}
+
+/// The part of a picture that covers a target of another shape.
+priv fn cover(content: f32, target: f32) -> [f32; 4] {
+    if content > target { let d = (1.0 - target / content) / 2.0; [d, 0.0, 1.0 - d, 1.0] } else { let d = (1.0 - content / target) / 2.0; [0.0, d, 1.0, 1.0 - d] }
+}
+
+/// Whether the unit quad misses the target entirely.
+priv fn outside(m: mat.M4) -> bool {
+    let c = [at(m, -0.5, -0.5), at(m, 0.5, -0.5), at(m, -0.5, 0.5), at(m, 0.5, 0.5)]
+    for a in 0u64..2 {
+        if c[0][a] > 1.0 && c[1][a] > 1.0 && c[2][a] > 1.0 && c[3][a] > 1.0 { return true }
+        if c[0][a] < -1.0 && c[1][a] < -1.0 && c[2][a] < -1.0 && c[3][a] < -1.0 { return true }
+    }
+    false
+}
+
+/// The part of the unit quad that lands within `reach` of the target's centre, in 0..1.
+priv fn shown(m: mat.M4, reach: f32) -> [f32; 4] {
+    let i = undo(m)
+    let r: [f32; 4] = [1.0, 1.0, 0.0, 0.0]
+    for c in [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]] {
+        let p = at(i, c[0] * reach, c[1] * reach)
+        for a in 0u64..2 {
+            let x = std.f32.clamp(p[a] + 0.5, 0.0, 1.0)
+            r[a] = std.f32.min(r[a], x)
+            r[a + 2] = std.f32.max(r[a + 2], x)
+        }
+    }
+    r
+}
+
+priv fn scissor(enc: pf.mac.Id, t: pf.gpu.Target, uv: [f32; 4]) needs { pf.gpu.Metal } {
+    let x = std.num.min(std.f32.floor(uv[0] * t.w.to_f32()).to_u64(), t.w - 1)
+    let y = std.num.min(std.f32.floor(uv[1] * t.h.to_f32()).to_u64(), t.h - 1)
+    let r = std.num.clamp(std.f32.ceil(uv[2] * t.w.to_f32()).to_u64(), x + 1, t.w)
+    let b = std.num.clamp(std.f32.ceil(uv[3] * t.h.to_f32()).to_u64(), y + 1, t.h)
+    pf.gpu.Metal.scissor(enc, pf.gpu.Scissor { x, y, w: r - x, h: b - y })
+}
+
+test "uniforms take what fits" {
+    let block: Vec<u32> = Vec.filled(12, 0u32)
+    // mat3 from a mat4: three columns, each padded to four words.
+    Hole { rows: 3, cols: 3, count: 1, whole: false, offset: 0, stride: 12, column: 4 }.put(mut block, mat.IDENTITY.m)
+    assert std.f32.from_bits(block[0]) == 1.0 && std.f32.from_bits(block[5]) == 1.0 && std.f32.from_bits(block[10]) == 1.0 && block[4] == 0
+    Hole { rows: 1, cols: 1, count: 1, whole: true, offset: 3, stride: 1, column: 1 }.put(mut block, [-2.0])
+    assert block[3].to_i32() == -2
+    assert live("g_Texture3Resolution") is .Some(.Resolution(3)) && live("g_AudioSpectrum16Left") is .Some(.Audio { right: false, n: 16 }) && live("g_Speed") is .None
+}
+
+test "matrices undo and clip" {
+    let m = scaled(moved(mat.IDENTITY, 3.0, 4.0), 2.0, 5.0)
+    let p = at(m, 1.0, 1.0)
+    let q = at(undo(m), p[0], p[1])
+    assert p == [5.0, 9.0] && std.f32.abs(q[0] - 1.0) < 0.0001 && std.f32.abs(q[1] - 1.0) < 0.0001
+    assert outside(m) && !outside(WHOLE)
+    assert shown(WHOLE, 1.0) == [0.0, 0.0, 1.0, 1.0]
+    assert cover(2.0, 1.0) == [0.25, 0.0, 0.75, 1.0]
+}

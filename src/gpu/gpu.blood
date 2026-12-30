@@ -220,6 +220,8 @@ pub fn Gpu.readable(g: Gpu, w: u64, h: u64) -> pf.mac.Id needs { Metal, pf.mac.O
 
 /// Intermediate render targets, kept between frames: making a texture costs far more than a draw.
 /// One that no frame asked for in a while is let go.
+pub fn Pool.new() -> Pool { Pool {} }
+
 pub struct Pool { priv free: Vec<Spare> = [], priv frame: u64 = 0 }
 
 @derive(Copy)

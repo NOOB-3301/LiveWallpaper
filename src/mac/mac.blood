@@ -35,6 +35,8 @@ pub shareable extern service Objc {
     @objc("numberWithDouble:") fn number(class: Id, v: f64) -> Id;
     @objc("numberWithInteger:") fn integer(class: Id, v: i64) -> Id;
     @objc("numberWithBool:") fn boolean(class: Id, v: bool) -> Id;
+    @objc("dataWithBytes:length:") fn data(class: Id, bytes: [u8]) -> Id;
+    @objc("dictionaryWithObject:forKey:") fn one(class: Id, value: Id, key: Id) -> Id;
     @objc("doubleValue") fn double(o: Id) -> f64;
 }
 

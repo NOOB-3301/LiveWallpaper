@@ -1,13 +1,70 @@
-/// Checks for developers: `paperflow-tools shaders DIR..` compiles every shader through Metal.
+/// Checks for developers: `shaders DIR..` compiles every shader through Metal, `render SCENE ASSETS
+/// OUT TIME W H` writes a frame as raw BGRA, `bench SCENE ASSETS SECONDS W H` times frames off screen.
 namespace pf.tools
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pf.mac.Objc, pf.gpu.Metal } {
+    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal } {
         let args = std.os.args()
         match args.get(0) ?? "" {
             "shaders" => shaders(args.view_of()[1..])
-            _ => { std.sys.Stdio.eprintln("usage: paperflow-tools shaders DIR.."); 2 }
+            "render" | "bench" if args.len() >= 6 => {
+                match try { frames(args)? } { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.msg); 1 } }
+            }
+            "msl" if args.len() >= 4 => { match try { translated(args)? } { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(e.msg); 1 } } }
+            _ => { std.sys.Stdio.eprintln("usage: paperflow-tools shaders DIR.. | render SCENE ASSETS OUT TIME W H | bench SCENE ASSETS SECONDS W H"); 2 }
         }
+    }
+}
+
+priv fn bad(msg: str) -> pf.scene.Error { pf.scene.Error { msg: msg.clone() } }
+
+priv fn frames(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal } fails { pf.scene.Error } {
+    let bench = args[0] == "bench"
+    let n = args.len()
+    let (w, h) = (std.num.parse_u64(args[n - 2]) ?? 1920, std.num.parse_u64(args[n - 1]) ?? 1080)
+    let seconds = (std.num.parse_f64(args[n - 3]) ?? 1.0).to_f32()
+    let e = pf.scene.Engine.load(pf.scene.Vfs.open(args[1], args[2])?, pf.scene.Props.new())?
+    for w in e.warnings { std.sys.Stdio.eprintln(w) }
+    let out = pf.gpu.Target { t: e.gpu.readable(w, h)?, w, h }
+    let gpu: f64 = 0.0
+    let start = std.sys.Clock.now()
+    let count: u64 = if bench { (seconds * 60.0).to_u64() } else { 1 }
+    for i in 0..count {
+        let r = pf.mac.pooled() { try { frame(mut e, out, if bench { i.to_f32() / 60.0 } else { seconds })? } }
+        gpu += r?
+    }
+    if bench {
+        let ms = (std.sys.Clock.now() - start).to_f64() / 1000000.0
+        std.sys.Stdio.eprintln("frames $count wall ${ms / count.to_f64()} ms gpu ${gpu * 1000.0 / count.to_f64()} ms")
+    } else {
+        let px: Vec<u8> = Vec.filled(w * h * 4, 0)
+        pf.gpu.Metal.read(out.t, mut px, w * 4, pf.gpu.Region { w, h }, 0)
+        let _ = try { std.sys.Fs.write(args[3], px)? }
+    }
+    pf.mac.Objc.release(out.t)
+    e.close()
+}
+
+/// Draws one frame and gives the seconds the GPU took.
+priv fn frame(mut e: pf.scene.Engine, out: pf.gpu.Target, time: f32) -> f64 needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.gpu.Metal } fails { pf.scene.Error } {
+    let .Some(cb) = pf.gpu.Metal.command_buffer(e.gpu.queue) else { fail bad("no command buffer") }
+    e.encode(cb, out, pf.scene.Input { time, dt: 1.0 / 60.0 })?
+    pf.gpu.Metal.commit(cb)
+    pf.gpu.Metal.wait(cb)
+    pf.gpu.Metal.gpu_end(cb) - pf.gpu.Metal.gpu_start(cb)
+}
+
+/// Prints a translated shader with its uniform blocks: `msl SCENE ASSETS NAME [COMBO=1 ..]`.
+priv fn translated(args: Vec<str>) needs { std.sys.Host } fails { pf.scene.Error } {
+    let source = pf.scene.shader.Source.load(pf.scene.Vfs.open(args[1], args[2])?, args[3])?
+    let combos: Map<str, i64> = Map.new()
+    for a in args.view_of()[4..] { let i = a.find("=") ?? { continue }; combos.insert(a[0..i].clone(), std.num.parse_i64(a[i + 1..]) ?? 1) }
+    let m = source.build(combos)?
+    std.sys.Stdio.eprintln(m.text)
+    for s in [m.vertex, m.fragment] {
+        std.sys.Stdio.eprintln("block ${s.size}")
+        for u in s.uniforms { std.sys.Stdio.eprintln("  ${u.name} at ${u.offset} rows ${u.ty.n} cols ${u.ty.c} array ${u.ty.arr} stride ${u.stride} column ${u.column}") }
+        for t in s.textures { std.sys.Stdio.eprintln("  texture ${t.index} slot ${t.slot}") }
     }
 }
 

@@ -151,6 +151,7 @@ pub struct Script { layer: i64, field: str, source: str, props: std.json.Value }
 
 pub struct Sound { name: str, files: Vec<str>, volume: Bound, visible: Bound, random: bool, silent: bool, single: bool }
 
+@derive(Copy)
 pub struct Shift { amount: f32, delay: f32, influence: f32 }
 
 /// Scene-wide switches; each may follow a user property.

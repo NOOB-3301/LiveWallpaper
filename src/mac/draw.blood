@@ -1,0 +1,61 @@
+/// Pictures drawn by the system: decoded image files and lines of text.
+namespace pf.mac
+
+pub shareable extern service Cg {
+    fn space(name: Id) -> Option<Id> = "CGColorSpaceCreateWithName"
+    fn bitmap(@ptr mut data: [u8], w: u64, h: u64, bits: u64, row: u64, space: Id, info: u32) -> Option<Id> = "CGBitmapContextCreate"
+    fn release(o: Id) = "CFRelease"
+    fn draw_image(ctx: Id, move r: Rect, image: Id) = "CGContextDrawImage"
+    fn scale(ctx: Id, x: f64, y: f64) = "CGContextScaleCTM"
+    fn fill(ctx: Id, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn text_at(ctx: Id, x: f64, y: f64) = "CGContextSetTextPosition"
+    fn width(image: Id) -> u64 = "CGImageGetWidth"
+    fn height(image: Id) -> u64 = "CGImageGetHeight"
+    fn source(data: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateWithData"
+    fn image(source: Id, i: u64, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateImageAtIndex"
+    fn provider(data: Id) -> Option<Id> = "CGDataProviderCreateWithCFData"
+    fn font(provider: Id) -> Option<Id> = "CGFontCreateWithDataProvider"
+    fn sized(font: Id, size: f64, matrix: u64, attributes: Option<Id>) -> Id = "CTFontCreateWithGraphicsFont"
+    fn named(name: Id, size: f64, matrix: u64) -> Id = "CTFontCreateWithName"
+    fn ascent(font: Id) -> f64 = "CTFontGetAscent"
+    fn descent(font: Id) -> f64 = "CTFontGetDescent"
+    fn leading(font: Id) -> f64 = "CTFontGetLeading"
+    fn line(text: Id) -> Id = "CTLineCreateWithAttributedString"
+    fn bounds(line: Id, mut ascent: f64, mut descent: f64, mut leading: f64) -> f64 = "CTLineGetTypographicBounds"
+    fn draw_line(line: Id, ctx: Id) = "CTLineDraw"
+    @objc("initWithString:attributes:") fn styled(o: Id, text: Id, attributes: Id) -> Id;
+}
+
+/// Straight-alpha RGBA, rows from the top.
+pub struct Bitmap { w: u64, h: u64, pixels: Vec<u8> }
+
+/// Draws into a new clear bitmap; the context's origin is its bottom left.
+pub fn paint(w: u64, h: u64, f: Id -> ()) -> Option<Bitmap> needs { Objc, Cg } {
+    let out = Bitmap { w, h, pixels: Vec.filled(w * h * 4, 0) }
+    let name = string("kCGColorSpaceSRGB")
+    defer Objc.release(name)
+    let space = Cg.space(name)?
+    defer Cg.release(space)
+    // Premultiplied RGBA is the one 8-bit layout with alpha that contexts take.
+    let ctx = Cg.bitmap(mut out.pixels, w, h, 8, w * 4, space, 1)?
+    f(ctx)
+    Cg.release(ctx)
+    let i: u64 = 0
+    while i < out.pixels.len() {
+        let a = out.pixels[i + 3].to_u32()
+        if a > 0 && a < 255 { for k in i..i + 3 { out.pixels[k] = std.num.min((out.pixels[k].to_u32() * 255 + a / 2) / a, 255).to_u8() } }
+        i += 4
+    }
+    .Some(out)
+}
+
+/// Decodes a PNG, JPEG or any other picture file the system reads.
+pub fn picture(file: [u8]) -> Option<Bitmap> needs { Objc, Cg } {
+    let source = Cg.source(Objc.data(class(c"NSData"), file), .None)?
+    defer Cg.release(source)
+    let image = Cg.image(source, 0, .None)?
+    defer Cg.release(image)
+    let (w, h) = (Cg.width(image), Cg.height(image))
+    if w == 0 || h == 0 || w > 16_384 || h > 16_384 { return .None }
+    paint(w, h) { ctx => Cg.draw_image(ctx, Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }, image) }
+}

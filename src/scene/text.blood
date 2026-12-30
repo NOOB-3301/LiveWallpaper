@@ -1,0 +1,103 @@
+/// Text layers: CoreText lines rendered once into a bitmap, tinted by the layer when drawn.
+namespace pf.scene.text
+
+/// The font in a scene file, or a system font of that name. The caller releases it.
+pub fn font(v: pf.scene.Vfs, name: str, size: f32) -> pf.mac.Id needs { std.sys.Fs, pf.mac.Objc, pf.mac.Cg } {
+    let low = std.text.ascii_lower_str(name)
+    let stem = name.clone()
+    for ext in [".otf", ".ttf", ".ttc", ".otc"] {
+        if !low.ends_with(ext) { continue }
+        let file = v.with(name) { d => pf.mac.Objc.data(pf.mac.class(c"NSData"), d) }
+        if file is .Some(d) && from_file(d, size) is .Some(f) { return f }
+        let from = (name.rfind("/") ?? std.u64.MAX).wrapping_add(1)
+        stem = name[from..name.len() - ext.len()].clone()
+    }
+    let s = pf.mac.string(stem)
+    defer pf.mac.Objc.release(s)
+    pf.mac.Cg.named(s, size.to_f64(), 0)
+}
+
+priv fn from_file(data: pf.mac.Id, size: f32) -> Option<pf.mac.Id> needs { pf.mac.Cg } {
+    let p = pf.mac.Cg.provider(data)?
+    defer pf.mac.Cg.release(p)
+    let f = pf.mac.Cg.font(p)?
+    defer pf.mac.Cg.release(f)
+    .Some(pf.mac.Cg.sized(f, size.to_f64(), 0, .None))
+}
+
+pub fn line_height(font: pf.mac.Id) -> f32 needs { pf.mac.Cg } { (pf.mac.Cg.ascent(font) + pf.mac.Cg.descent(font) + pf.mac.Cg.leading(font)).to_f32() }
+
+/// A bitmap and where it lies in the text's box: x, y, width, height in points.
+pub struct Placed { bitmap: pf.mac.Bitmap, rect: [f32; 4] }
+
+@derive(Copy)
+priv struct Line { id: pf.mac.Id, w: f32, ascent: f32, h: f32 }
+
+/// `.None` when there is nothing to show.
+pub fn render(font: pf.mac.Id, t: pf.scene.TextLayer, box: [f32; 2], scale: f32) -> Option<Placed> needs { pf.mac.Objc, pf.mac.Cg } {
+    if t.value.is_empty() { return .None }
+    let key = pf.mac.string("NSFont")
+    let white = pf.mac.string("CTForegroundColorFromContext")
+    let style = pf.mac.Objc.make(pf.mac.class(c"NSMutableDictionary"))
+    pf.mac.Objc.put(style, font, key)
+    pf.mac.Objc.put(style, pf.mac.Objc.boolean(pf.mac.class(c"NSNumber"), true), white)
+    let lines: Vec<Line> = []
+    let (wide, high): (f32, f32) = (0.0, 0.0)
+    for s in t.value.split("\n") {
+        let text = pf.mac.string(s)
+        let styled = pf.mac.Cg.styled(pf.mac.Objc.alloc(pf.mac.class(c"NSAttributedString")), text, style)
+        let id = pf.mac.Cg.line(styled)
+        pf.mac.Objc.release(styled)
+        pf.mac.Objc.release(text)
+        let (a, d, l): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        let w = std.f32.max(pf.mac.Cg.bounds(id, mut a, mut d, mut l).to_f32(), 0.0)
+        let h = std.f32.max((a + d + l).to_f32(), 0.0)
+        lines.push(Line { id, w, ascent: a.to_f32(), h })
+        wide = std.f32.max(wide, w)
+        high += h
+    }
+    for o in [key, white, style] { pf.mac.Objc.release(o) }
+    let pad = std.f32.max(t.padding, 0.0)
+    let pw = std.f32.max(std.f32.ceil((wide + 2.0 * pad) * scale), 1.0)
+    let ph = std.f32.max(std.f32.ceil((high + 2.0 * pad) * scale), 1.0)
+    if pw > 16384.0 || ph > 16384.0 { for l in lines { pf.mac.Cg.release(l.id) }; return .None }
+    let (w, h) = (pw / scale, ph / scale)
+    let across = side(t.h_align)
+    let bitmap = pf.mac.paint(pw.to_u64(), ph.to_u64()) { ctx =>
+        pf.mac.Cg.scale(ctx, scale.to_f64(), scale.to_f64())
+        pf.mac.Cg.fill(ctx, 1.0, 1.0, 1.0, 1.0)
+        let top = pad
+        for l in lines {
+            pf.mac.Cg.text_at(ctx, (pad + (wide - l.w) * across).to_f64(), (h - top - l.ascent).to_f64())
+            pf.mac.Cg.draw_line(l.id, ctx)
+            top += l.h
+        }
+    }
+    for l in lines { pf.mac.Cg.release(l.id) }
+    let .Some(bitmap) = move bitmap else { return .None }
+    let x = std.f32.round((box[0] - w) * across * scale) / scale
+    let y = std.f32.round((box[1] - h) * side(t.v_align) * scale) / scale
+    .Some(Placed { bitmap, rect: [x, y, w, h] })
+}
+
+/// 0 at the start, 1 at the end of the free space.
+priv fn side(align: str) -> f32 { match align { "center" => 0.5, "right" | "bottom" => 1.0, _ => 0.0 } }
+
+test "text is laid out in its box" {
+    provide { pf.mac.Objc, pf.mac.Cg } {
+        pf.mac.pooled() {
+            let name = pf.mac.string("Helvetica")
+            let f = pf.mac.Cg.named(name, 20.0, 0)
+            let t = pf.scene.TextLayer { font: "", points: 20.0, h_align: "right", v_align: "center", padding: 2.0, value: "12:30\nMon" }
+            let .Some(p) = render(f, t, [200.0, 100.0], 2.0) else { assert false; return }
+            assert p.bitmap.w.to_f32() == p.rect[2] * 2.0 && p.bitmap.h.to_f32() == p.rect[3] * 2.0
+            assert std.f32.abs(p.rect[0] + p.rect[2] - 200.0) < 0.6
+            assert std.f32.abs(p.rect[1] + p.rect[3] / 2.0 - 50.0) < 0.6
+            let ink: u64 = 0
+            for i in 0..p.bitmap.pixels.len() / 4 { if p.bitmap.pixels[i * 4 + 3] > 0 { ink += 1; assert p.bitmap.pixels[i * 4] == 255 } }
+            assert ink > 100
+            t.value = ""
+            assert render(f, t, [200.0, 100.0], 2.0) is .None
+        }
+    }
+}

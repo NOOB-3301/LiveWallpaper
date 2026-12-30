@@ -841,7 +841,7 @@ priv fn P.function(mut p: P, ret: Ty, name: str) fails { pf.scene.Error } {
         }
         head.push(match t.k {
             .Sampler | .Shadow => "${p.name(t)} $arg, sampler ${arg}_s"
-            _ => if t.arr > 0 { "thread ${p.name(t)} (&$arg)[${t.arr}]" } else if out { "thread ${p.name(t)}& $arg" } else { "${p.name(t)} $arg" }
+            _ => if t.arr > 0 && !out { "lw_array<${p.name(t)}, ${t.arr}> $arg" } else if t.arr > 0 { "thread ${p.name(t)} (&$arg)[${t.arr}]" } else if out { "thread ${p.name(t)}& $arg" } else { "${p.name(t)} $arg" }
         })
         params.push(t)
         outs.push(out)
@@ -864,6 +864,13 @@ priv fn P.function(mut p: P, ret: Ty, name: str) fails { pf.scene.Error } {
 pub const PRELUDE: str = r#"#include <metal_stdlib>
 using namespace metal;
 template <typename T> T lw_mod(T a, T b) { return a - b * floor(a / b); }
+// An array argument, copied as the language says, from whichever memory it is in.
+template <typename T, int N> struct lw_array {
+    T v[N];
+    lw_array(constant T (&a)[N]) { for (int i = 0; i < N; i++) v[i] = a[i]; }
+    lw_array(thread const T (&a)[N]) { for (int i = 0; i < N; i++) v[i] = a[i]; }
+    thread T& operator[](int i) { return v[i]; }
+};
 inline float lw_dot(float a, float b) { return a * b; }
 template <int N> float lw_dot(vec<float, N> a, vec<float, N> b) { return dot(a, b); }
 inline float lw_distance(float a, float b) { return abs(a - b); }
