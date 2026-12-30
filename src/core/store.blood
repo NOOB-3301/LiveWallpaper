@@ -1,0 +1,93 @@
+/// Where things live, and the two files the service keeps.
+namespace pf.core
+
+/// `~/Library/Application Support/LiveWallpaper`; the old name keeps everybody's library in place.
+pub fn support() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/LiveWallpaper" }
+pub fn library() -> str needs { std.sys.Env } { "${support()}/Library" }
+pub fn assets() -> str needs { std.sys.Env } { "${support()}/WallpaperEngineAssets" }
+pub fn backups() -> str needs { std.sys.Env } { "${support()}/Backups" }
+/// Where the system keeps the Aerial movies that also play on the lock screen.
+pub fn aerials() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/com.apple.wallpaper/aerials/videos" }
+
+/// The socket between the two programs. A Unix socket's name must be shorter than 104 bytes.
+pub fn socket() -> str needs { std.sys.Env, std.sys.Fs, Me } {
+    let p = "${support()}/service.sock"
+    if p.len() < 104 { return p }
+    let folder = "/tmp/lw-${Me.uid()}"
+    let _ = try { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+    "$folder/service.sock"
+}
+pub shareable extern service Me { fn uid() -> u32 = "getuid" }
+
+/// The bundle identifiers keep the old spelling: others would lose people's files and permissions.
+pub const APP_ID: str = "com.noob3301.LiveWallpaper"
+pub const SERVICE_ID: str = "com.noob3301.LiveWallpaper.service"
+pub const VERSION: str = "8.0.0"
+
+pub fn load_state() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let file = "${support()}/state.json"
+    let text = std.sys.Fs.read_text(file) ?? { return State {} }
+    match try { State.read(text)? } {
+        .Ok(s) => s
+        .Err(_) => {
+            // Unreadable, but maybe all somebody has: it is put aside, never written over.
+            let _ = try { std.sys.Fs.rename(file, "${support()}/state.corrupt-${std.sys.Clock.wall().ns / 1000000000}.json")? }
+            State {}
+        }
+    }
+}
+
+/// Writes `s` as the next revision; false when the disk refuses.
+pub fn save_state(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs } {
+    s.revision += 1
+    s.schema = 2
+    s.normalize()
+    write("${support()}/state.json", std.json.encode_pretty(s))
+}
+
+priv fn write(path: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    (try { std.sys.Fs.make_dir_all(support())?; std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }) is .Ok(_)
+}
+
+/// A desktop picture we replaced, to put back.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Original { url: str, scaling: u64, allow_clipping: bool }
+
+/// `agent.json`: what must survive a crash or a restart of the service.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Record {
+    /// Play again at the next launch.
+    wants_running: bool = false
+    /// Aerial movies that ours stand in for.
+    aerial_slots: Vec<str> = []
+    /// Display number to desktop picture.
+    originals: Map<str, Original> = Map.new()
+    legacy_imported: bool = true
+}
+
+pub fn load_record() -> Record needs { std.sys.Env, std.sys.Fs } {
+    std.json.decode(std.sys.Fs.read_text("${support()}/agent.json") ?? "{}") ?? Record {}
+}
+
+/// Changes the record while nobody else does.
+pub fn change_record(f: (mut Record) -> ()) needs { std.sys.Env, std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(support())?
+        std.sys.Fs.with_lock("${support()}/agent.lock", .Exclusive) {
+            let r = load_record()
+            f(mut r)
+            let _ = write("${support()}/agent.json", std.json.encode_pretty(r))
+        }?
+    }
+}
+
+test "a broken file is put aside, and a saved one comes back" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Fs.make_dir_all(support())?
+        std.sys.Fs.write("${support()}/state.json", [123, 111])?
+        assert load_state().items.is_empty() && !std.sys.Fs.exists("${support()}/state.json")?
+        let s = State { muted: false, revision: 4 }
+        assert save_state(mut s) && load_state().revision == 5 && !load_state().muted
+    }
+}

@@ -1,0 +1,404 @@
+/// The library and its settings, shared by the service and the settings app. The names in the files
+/// are those of version 7 and before, so an update keeps everything.
+namespace pf.core
+
+@derive(Copy, Eq, Hash, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Place { Desktop, Lock }
+pub const PLACES: [Place; 2] = [.Desktop, .Lock]
+pub fn Place.label(p: Place) -> str { match p { .Desktop => "Desktop", .Lock => "Lock Screen" } }
+
+/// How much of a scene is known to work; shown as a badge.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Support { Full, Partial, PreviewOnly }
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct SceneInfo {
+    support: Support = .Full
+    notes: Vec<str> = []
+    design_width: i64 = 1920
+    design_height: i64 = 1080
+    @std.Json(omit_empty: true) loop_seconds: Option<f64> = .None
+    needs_shared_assets: bool = false
+    analysis_revision: i64 = 1
+}
+
+/// One wallpaper. `path` is the movie, or the `scene.pkg` or `scene.json` of a scene.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Item {
+    id: str
+    path: str
+    @std.Json(omit_empty: true) title: Option<str> = .None
+    @std.Json(omit_empty: true) author: Option<str> = .None
+    @std.Json(rename: "workshopID", omit_empty: true) workshop: Option<str> = .None
+    @std.Json(rename: "previewPath", omit_empty: true) preview: Option<str> = .None
+    @std.Json(omit_empty: true) tags: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) scene: Option<SceneInfo> = .None
+}
+pub fn Item.name(i: Item) -> str { if i.title is .Some(t) { t.clone() } else { stem(i.path) } }
+pub fn Item.folder(i: Item) -> str { i.path[0..i.path.rfind("/") ?? 0].clone() }
+
+/// The file name without its folder and extension.
+pub fn stem(path: str) -> str {
+    let name = path[(match try { path.rfind("/")? } { .Ok(i) => i + 1, .Err(_) => 0 })..]
+    name[0..name.rfind(".") ?? name.len()].clone()
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Unit { Seconds, Minutes, Hours }
+
+/// How a playlist moves on.
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Rules {
+    shuffle: bool = false
+    rotate_enabled: bool = true
+    interval_value: i64 = 5
+    interval_unit: Unit = .Minutes
+    /// Also move on when the Mac wakes and when the service starts at login.
+    change_on_wake: bool = false
+}
+
+/// What one place shows. `playlist` holds the items of the saved playlist it runs, none being the
+/// whole library, which never moves on by itself.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Target {
+    enabled: bool = true
+    @std.Json(rename: "selectedID", omit_empty: true) selected: Option<str> = .None
+    @std.Json(omit_empty: true) playlist: Option<Vec<str>> = .None
+    @std.Json(rename: "playlistID", omit_empty: true) playlist_id: Option<str> = .None
+    shuffle: bool = false
+    rotate_enabled: bool = false
+    interval_value: i64 = 5
+    interval_unit: Unit = .Minutes
+    change_on_wake: bool = false
+}
+pub fn Target.rules(t: Target) -> Rules { Rules { shuffle: t.shuffle, rotate_enabled: t.rotate_enabled, interval_value: t.interval_value, interval_unit: t.interval_unit, change_on_wake: t.change_on_wake } }
+fn Target.obey(mut t: Target, r: Rules) {
+    t.shuffle = r.shuffle
+    t.rotate_enabled = r.rotate_enabled
+    t.interval_value = r.interval_value
+    t.interval_unit = r.interval_unit
+    t.change_on_wake = r.change_on_wake
+}
+/// Seconds between two wallpapers, at least 5.
+pub fn Target.interval(t: Target) -> f64 {
+    std.f64.max(5.0, t.interval_value.to_f64() * match t.interval_unit { .Seconds => 1.0, .Minutes => 60.0, .Hours => 3600.0 })
+}
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Playlist { id: str, name: str, @std.Json(rename: "itemIDs") items: Vec<str>, rules: Rules = Rules {} }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum FitMode { Fill, Fit, Stretch, None, MatchBlurred }
+
+/// The user's value for one of a scene's own settings.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Setting { Bool { @std.Json(rename: "_0") v: bool }, Number { @std.Json(rename: "_0") v: f64 }, String { @std.Json(rename: "_0") v: str }, Color { red: f64, green: f64, blue: f64 } }
+
+/// As the JSON a scene expects: colours are "r g b".
+pub fn Setting.json(s: Setting) -> str {
+    match s {
+        .Bool { v } => if v { "true" } else { "false" }
+        .Number { v } => std.json.encode(v)
+        .String { v } => std.json.encode(v)
+        .Color { red, green, blue } => "\"$red $green $blue\""
+    }
+}
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct SceneOptions {
+    @std.Json(omit_empty: true) fps: Option<i64> = .None
+    render_scale: f64 = 1.0
+    zoom: f64 = 1.0
+    fit_mode: FitMode = .MatchBlurred
+    /// 0 to 1, 0.5 being the middle.
+    pan_x: f64 = 0.5
+    pan_y: f64 = 0.5
+    volume: f64 = 1.0
+    audio_response: bool = false
+    antialiasing: bool = false
+    properties: Map<str, Setting> = Map.new()
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum BatteryMode { KeepRunning, ReducedQuality, Pause }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Power {
+    @std.Json(omit_empty: true) frame_rate_cap: Option<i64> = .None
+    battery_mode: BatteryMode = .ReducedQuality
+    battery_render_scale: f64 = 0.5
+    @std.Json(rename: "batteryFPS") battery_fps: i64 = 24
+    skip_repeated_frames: bool = true
+    render_only_on_change: bool = false
+}
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct State {
+    schema: i64 = 2
+    /// Goes up with every write.
+    revision: i64 = 0
+    @std.Json(rename: "videos") items: Vec<Item> = []
+    muted: bool = true
+    @std.Json(rename: "sceneFPS") scene_fps: i64 = 30
+    scene_zoom: f64 = 1.0
+    /// The lock screen follows the desktop, apart from `enabled`.
+    same_for_both: bool = true
+    desktop: Target = Target {}
+    lock: Target = Target {}
+    scene_options: Map<str, SceneOptions> = Map.new()
+    power: Power = Power {}
+    playlists: Vec<Playlist> = []
+}
+
+/// Reads `state.json` of any version.
+pub fn State.read(text: str) -> State fails { std.json.Bad } {
+    let raw = std.json.Value.parse(text)?
+    let s: State = std.json.decode(text)?
+    if raw.get_view("desktop") is .None && pf.scene.json.int(raw, "schema", 1) < 2 {
+        // Version 1 had one choice and two switches for both places.
+        let t = Target {
+            selected: match raw.get_view("selectedID") { .Some(v) => v.as_str(), .None => .None }
+            rotate_enabled: pf.scene.json.int(raw, "rotateEnabled", 1) != 0 && !(pf.scene.json.has(raw, "rotateEnabled") && !pf.scene.json.flag(raw, "rotateEnabled"))
+            interval_value: pf.scene.json.int(raw, "intervalValue", 5)
+            interval_unit: match pf.scene.json.text(raw, "intervalUnit", "minutes") { "seconds" => .Seconds, "hours" => .Hours, _ => .Minutes }
+        }
+        s.lock = Target { enabled: !pf.scene.json.has(raw, "applyToLockScreen") || pf.scene.json.flag(raw, "applyToLockScreen"), ..t.clone() }
+        s.desktop = Target { enabled: !pf.scene.json.has(raw, "applyToDesktop") || pf.scene.json.flag(raw, "applyToDesktop"), ..t }
+        s.muted = true
+        s.same_for_both = true
+    }
+    s.schema = 2
+    s.scene_fps = std.num.clamp(s.scene_fps, 10, 120)
+    s.scene_zoom = std.f64.clamp(s.scene_zoom, 0.5, 2.0)
+    s.desktop.interval_value = std.num.clamp(s.desktop.interval_value, 1, 999)
+    s.lock.interval_value = std.num.clamp(s.lock.interval_value, 1, 999)
+    // Lists from before playlists had names get one; fixed ids, so both programs agree.
+    if s.desktop.playlist is .Some(items) && s.desktop.playlist_id is .None {
+        s.playlists.push(Playlist { id: "6D1E0A52-7B1B-4C55-9E55-0D5E5C0A0001", name: "Desktop Playlist", items: items.clone(), rules: s.desktop.rules() })
+        s.desktop.playlist_id = .Some("6D1E0A52-7B1B-4C55-9E55-0D5E5C0A0001")
+    }
+    if !s.same_for_both && s.lock.playlist is .Some(items) && s.lock.playlist_id is .None {
+        s.playlists.push(Playlist { id: "6D1E0A52-7B1B-4C55-9E55-0D5E5C0A0002", name: "Lock Screen Playlist", items: items.clone(), rules: s.lock.rules() })
+        s.lock.playlist_id = .Some("6D1E0A52-7B1B-4C55-9E55-0D5E5C0A0002")
+    }
+    s.normalize()
+    s
+}
+
+/// The settings in force at `p`.
+pub fn State.at(s: State, p: Place) -> Target {
+    if p is .Lock && !s.same_for_both { return s.lock.clone() }
+    if p is .Lock { return Target { enabled: s.lock.enabled, ..s.desktop.clone() } }
+    s.desktop.clone()
+}
+
+pub fn State.item(s: State, id: str) -> Option<Item> { for i in s.items { if i.id == id { return .Some(i.clone()) } }; .None }
+
+/// What `p` goes through: its playlist without the items that are gone, or the library.
+pub fn State.items_at(s: State, p: Place) -> Vec<Item> {
+    let .Some(ids) = s.at(p).playlist else { return s.items.clone() }
+    let out: Vec<Item> = []
+    for id in ids { if s.item(id) is .Some(i) { out.push(i) } }
+    out
+}
+
+pub fn State.can_play(s: State, p: Place) -> bool { s.at(p).enabled && !s.items_at(p).is_empty() }
+pub fn State.has_several(s: State, p: Place) -> bool { s.items_at(p).len() > 1 }
+/// Only a playlist somebody made moves on; a single choice stays.
+pub fn State.rotates(s: State, p: Place) -> bool { let t = s.at(p); t.playlist is .Some(_) && t.rotate_enabled && s.has_several(p) }
+pub fn State.shuffles(s: State, p: Place) -> bool { let t = s.at(p); t.playlist is .Some(_) && t.shuffle }
+pub fn State.wakes(s: State, p: Place) -> bool { let t = s.at(p); t.playlist is .Some(_) && t.change_on_wake && s.has_several(p) }
+/// Whether `id` is the choice for `p`; drives the badges in the library.
+pub fn State.chosen(s: State, id: str, p: Place) -> bool { let t = s.at(p); t.enabled && t.selected is .Some(x) && x == id }
+pub fn State.options(s: State, id: str) -> SceneOptions { s.scene_options.get(id) ?? SceneOptions {} }
+
+/// Makes the lock screen repeat the desktop while they are the same.
+pub fn State.normalize(mut s: State) {
+    if s.same_for_both { s.lock = Target { enabled: s.lock.enabled, ..s.desktop.clone() } }
+}
+
+/// Before `places` get something of their own: one place alone parts from the other, both join.
+priv fn State.part(mut s: State, places: [Place]) {
+    s.normalize()
+    s.same_for_both = places.len() == 2 || (s.same_for_both && places.is_empty())
+}
+
+/// Shows `id` at `places` and turns those on.
+pub fn State.assign(mut s: State, id: str, places: [Place]) {
+    if places.is_empty() || s.item(id) is .None { return }
+    s.part(places)
+    for p in places {
+        if p is .Desktop { s.desktop.selected = .Some(id.clone()); s.desktop.enabled = true } else { s.lock.selected = .Some(id.clone()); s.lock.enabled = true }
+    }
+    s.normalize()
+}
+
+/// Adds or changes a playlist; places that run it follow at once.
+pub fn State.save_playlist(mut s: State, list: Playlist) {
+    let list = Playlist { items: [id.clone() for id in list.items if s.item(id) is .Some(_)], ..list.clone() }
+    let found = false
+    for x in mut s.playlists { if x.id == list.id { x = list.clone(); found = true } }
+    let id = list.id.clone()
+    if !found { s.playlists.push(list) }
+    for p in PLACES { if s.at(p).playlist_id is .Some(x) && x == id { s.run(.Some(id.clone()), p) } }
+    s.normalize()
+}
+
+/// Places that ran it go back to the whole library.
+pub fn State.delete_playlist(mut s: State, id: str) {
+    s.playlists = [x.clone() for x in s.playlists if x.id != id]
+    for p in PLACES { if s.at(p).playlist_id is .Some(x) && x == id { s.run(.None, p) } }
+    s.normalize()
+}
+
+/// Runs a playlist, or the whole library, at `places` and turns those on.
+pub fn State.apply_playlist(mut s: State, id: Option<str>, places: [Place]) {
+    if places.is_empty() || (id is .Some(x) && !(s.playlists.any { l => l.id == x })) { return }
+    s.part(places)
+    for p in places { s.run(id, p); if p is .Desktop { s.desktop.enabled = true } else { s.lock.enabled = true } }
+    s.normalize()
+}
+
+priv fn State.run(mut s: State, id: Option<str>, p: Place) {
+    let t = if p is .Desktop { s.desktop.clone() } else { s.lock.clone() }
+    t.playlist = .None
+    t.playlist_id = .None
+    if id is .Some(id) { for l in s.playlists { if l.id == id {
+        t.playlist = .Some(l.items.clone())
+        t.playlist_id = .Some(id.clone())
+        t.obey(l.rules)
+        if !(t.selected is .Some(x) && (l.items.any { i => i == x })) { t.selected = if l.items.is_empty() { .None } else { .Some(l.items[0].clone()) } }
+    } } }
+    if p is .Desktop { s.desktop = t } else { s.lock = t }
+}
+
+/// Takes items out of the library, the playlists and the choices.
+pub fn State.remove(mut s: State, ids: Vec<str>) {
+    s.items = [i.clone() for i in s.items if !(ids.any { x => x == i.id })]
+    s.playlists = [Playlist { items: [i.clone() for i in l.items if !(ids.any { x => x == i })], ..l.clone() } for l in s.playlists]
+    for id in ids { let _ = s.scene_options.remove(id) }
+    for t in 0..2 {
+        let x = if t == 0 { s.desktop.clone() } else { s.lock.clone() }
+        if x.playlist is .Some(p) { x.playlist = .Some([i.clone() for i in p if !(ids.any { x => x == i })]) }
+        if x.selected is .Some(c) && (ids.any { x => x == c }) { x.selected = .None }
+        if t == 0 { s.desktop = x } else { s.lock = x }
+    }
+}
+
+/// What the settings app asks of the service.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub enum Command {
+    Commit { @std.Json(rename: "_0") state: State }
+    Start { @std.Json(rename: "itemID", omit_empty: true) item: Option<str> = .None, @std.Json(omit_empty: true) target: Option<Place> = .None }
+    Stop
+    Pause
+    Resume
+    Next { @std.Json(omit_empty: true) target: Option<Place> = .None }
+    Previous { @std.Json(omit_empty: true) target: Option<Place> = .None }
+    SetMuted { @std.Json(rename: "_0") on: bool }
+    Quit
+    Status
+}
+
+/// As JSON in version 7's form, where a command without details still has a pair of braces.
+pub fn Command.write(c: Command) -> str {
+    let s = std.json.encode(c)
+    if s.starts_with("{") { s } else { "{$s:{}}" }
+}
+pub fn Command.read(text: str) -> Option<Command> {
+    let bare = if text.ends_with(":{}}") && text.starts_with("{") { text[1..text.len() - 4].clone() } else { text.clone() }
+    match try { std.json.decode<Command>(bare)? } { .Ok(c) => .Some(c), .Err(_) => match try { std.json.decode<Command>(text)? } { .Ok(c) => .Some(c), .Err(_) => .None } }
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Playback { Stopped, Playing, Paused }
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Slot { target: Place, @std.Json(rename: "itemID", omit_empty: true) item: Option<str> = .None, @std.Json(omit_empty: true) error: Option<str> = .None }
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Status {
+    playback: Playback = .Stopped
+    slots: Vec<Slot> = []
+    state_revision: i64 = 0
+    muted: bool = true
+    @std.Json(omit_empty: true) message: Option<str> = .None
+    @std.Json(omit_empty: true) lock_busy: Option<bool> = .None
+}
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Kind { Command, Reply, Error, Status }
+
+/// One message on the socket: 4 bytes of length, big end first, then this as JSON.
+@derive(std.Json)
+pub struct Envelope { id: str, kind: Kind, payload: str }
+pub const MAX_FRAME: u64 = 16777216
+
+pub fn frame(id: str, kind: Kind, payload: str) -> Vec<u8> {
+    let body = std.json.encode(Envelope { id: id.clone(), kind, payload: std.enc.base64_str(std.bytes.of_str(payload), .Standard) })
+    let n = body.len()
+    let out: Vec<u8> = [(n >> 24).to_u8(), (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]
+    out.append_copy(std.bytes.of_str(body))
+    out
+}
+
+pub enum Got { Message { id: str, kind: Kind, payload: str }, More, Broken }
+
+/// Takes the first whole message off `buffer`.
+pub fn unframe(mut buffer: Vec<u8>) -> Got {
+    if buffer.len() < 4 { return .More }
+    let n: u64 = 0
+    for i in 0..4 { n = n * 256 + buffer[i].to_u64() }
+    if n == 0 || n > MAX_FRAME { return .Broken }
+    if buffer.len() < n + 4 { return .More }
+    let text = std.text.from_utf8_lossy(buffer.view_of()[4..n + 4])
+    buffer = buffer.view_of()[n + 4..].to_vec()
+    let e: Envelope = std.json.decode(text) ?? { return .Broken }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(e.payload), .Standard) ?? { return .Broken }
+    .Message { id: e.id, kind: e.kind, payload: std.text.from_utf8_lossy(raw) }
+}
+
+test "version 7 settings survive a round trip" {
+    let text = r#"{"desktop":{"changeOnWake":false,"enabled":true,"intervalUnit":"hours","intervalValue":2,"rotateEnabled":true,"selectedID":"B","shuffle":true,"playlist":["B","A","gone"]},"lock":{"enabled":false},"muted":false,"playlists":[],"power":{"batteryFPS":15,"batteryMode":"pause","batteryRenderScale":0.5},"revision":9,"sameForBoth":true,"sceneFPS":60,"schema":2,"sceneOptions":{"A":{"fitMode":"matchBlurred","panX":0.25,"renderScale":1,"properties":{"hdr":{"bool":{"_0":true}},"n":{"number":{"_0":2.5}},"c":{"color":{"red":1,"green":0.5,"blue":0}}}}},"videos":[{"id":"A","path":"/x/one.mp4"},{"id":"B","path":"/x/2/scene.pkg","title":"Two","scene":{"support":"previewOnly","notes":["n"],"designWidth":10,"designHeight":20,"needsSharedAssets":true,"analysisRevision":3}}]}"#
+    let s = State.read(text)?
+    let again = State.read(std.json.encode(s))?
+    assert std.json.encode(again) == std.json.encode(s)
+    assert s.items[0].name() == "one" && s.items[1].scene is .Some(x) && x.support is .PreviewOnly
+    assert s.power.battery_fps == 15 && s.power.battery_mode is .Pause && s.desktop.interval() == 7200.0
+    let o = s.options("A")
+    assert o.pan_x == 0.25 && o.zoom == 1.0
+    let c = o.properties.get("c")?
+    assert c.json() == "\"1.0 0.5 0.0\""
+    // The nameless playlist got a name, and the lock screen follows but stays off.
+    assert s.playlists.len() == 1 && s.playlists[0].rules.shuffle && !s.at(.Lock).enabled && s.at(.Lock).shuffle
+    assert [i.id.clone() for i in s.items_at(.Desktop)] == ["B", "A"] && s.rotates(.Desktop) && !s.can_play(.Lock)
+}
+
+test "choices part and join the two places" {
+    let s = State { items: [Item { id: "A", path: "/a.mp4" }, Item { id: "B", path: "/b.mp4" }] }
+    s.assign("A", [.Desktop, .Lock])
+    s.assign("B", [.Lock])
+    assert !s.same_for_both && s.chosen("A", .Desktop) && s.chosen("B", .Lock)
+    s.save_playlist(Playlist { id: "P", name: "p", items: ["B", "gone"] })
+    s.apply_playlist(.Some("P"), [.Desktop, .Lock])
+    assert s.same_for_both && s.chosen("B", .Desktop) && s.items_at(.Lock).len() == 1
+    s.remove(["B"])
+    assert s.items_at(.Desktop).is_empty() && !s.can_play(.Desktop)
+    s.delete_playlist("P")
+    assert s.can_play(.Desktop) && s.playlists.is_empty()
+}
+
+test "version 1 files are understood" {
+    let s = State.read(r#"{"selectedID":"A","rotateEnabled":false,"applyToLockScreen":false,"videos":[{"id":"A","path":"/a.mp4"}]}"#)?
+    assert s.desktop.enabled && !s.lock.enabled && s.chosen("A", .Desktop) && !s.desktop.rotate_enabled
+}
+
+test "commands look the way version 7 wrote them" {
+    assert Command.read(r#"{"start":{"itemID":"A","target":"lock"}}"#) is .Some(.Start { item: .Some(i), target: .Some(.Lock) }) && i == "A"
+    assert Command.Quit.write() == "{\"quit\":{}}" && Command.read("{\"quit\":{}}") is .Some(.Quit)
+    assert Command.read("{\"next\":{}}") is .Some(.Next { target: .None }) && Command.read("{}") is .None
+    let b = frame("1", .Reply, "häh")
+    b.push(7)
+    let .Message { payload, .. } = unframe(mut b) else { assert false; return }
+    assert payload == "häh" && b.len() == 1 && unframe(mut b) is .More
+}
