@@ -35,6 +35,7 @@ pub struct Item {
     @std.Json(omit_empty: true) scene: Option<SceneInfo> = .None
 }
 pub fn Item.name(i: Item) -> str { if i.title is .Some(t) { t.clone() } else { stem(i.path) } }
+pub fn Item.is_scene(i: Item) -> bool { i.scene is .Some(_) }
 pub fn Item.folder(i: Item) -> str { i.path[0..i.path.rfind("/") ?? 0].clone() }
 
 /// The file name without its folder and extension.

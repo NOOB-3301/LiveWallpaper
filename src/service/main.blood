@@ -1,0 +1,560 @@
+/// The background program: it keeps the wallpaper going while the settings app is closed.
+///
+/// Four threads that all sleep when nothing happens: this one waits for the system, the menu and the
+/// socket and decides; one draws scenes; one makes lock screen movies; one minds the socket.
+namespace pf.service
+
+/// What the threads share.
+priv struct Lines {
+    orders: std.sync.Channel<pf.scene.Order>
+    chores: std.sync.Channel<Chore>
+    letters: std.sync.Channel<Letter>
+    inbox: std.sync.Channel<Mail>
+    /// The lock screen order that counts, and whether the screen is locked.
+    wanted: std.sync.Atomic<u64>
+    locked: std.sync.Atomic<bool>
+}
+
+priv const MAIL: i64 = 1
+priv const POWER: i64 = 2
+
+@c_fn("pf_power")
+pub fn power_imp(_context: u64) { provide { pf.mac.Objc, pf.mac.App } { pf.mac.post(POWER) } }
+
+/// The system wants the program to end, at logout for example: Apple's pictures go back first.
+@c_fn("pf_ending")
+pub fn ending_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, _app: u64) -> u64 {
+    provide { std.sys.Host, pf.mac.Objc, pf.mac.Av, pf.mac.App, Files, Shell, pf.core.Me, pf.core.Home } { farewell() }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.gpu.Metal, pf.scene.script.Js, pf.scene.Ear, Studio, Files, Tv, Shell, pf.core.Me, pf.core.Home } {
+        let _ = try { std.sys.Fs.make_dir_all(pf.core.support())? }
+        // One copy at a time; one of version 7 has no lock but answers on the socket.
+        let free = try { std.sys.Fs.try_lock_path("${pf.core.support()}/service.lock")? }
+        match move free {
+            .Ok(lock) => match move lock {
+                .Some(lock) => {
+                    if (try { std.sys.Net.close_quiet(std.sys.Unix.connect(pf.core.socket())?) }) is .Err(_) { run() }
+                    lock.release()
+                }
+                .None => {}
+            }
+            .Err(_) => {}
+        }
+    }
+    0
+}
+
+priv fn clock() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000000.0 }
+
+/// Gives everything back and ends the program. What the other threads do does not matter any more.
+priv fn farewell() needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Av, pf.mac.App, Files, Shell, pf.core.Me } {
+    if give_back() { restart() }
+    restore_pictures()
+    let _ = try { std.sys.Fs.remove(pf.core.socket())? }
+    std.sys.Process.exit(0)
+}
+
+priv fn run() needs { std.sys.Host, pf.core.Where, std.tasks.Tasks, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.gpu.Metal, pf.scene.script.Js, pf.scene.Ear, Studio, Files, Tv, Shell, pf.core.Me } {
+    let opened = try { std.sys.Poll.open()? }
+    let .Ok(poll) = move opened else { return }
+    let woken = try { poll.waker(std.sys.WAKE_TOKEN)? }
+    let .Ok(waker) = move woken else { return }
+    let heard = try { std.sys.Signals.open([.Term, .Int])? }
+    let .Ok(watcher) = move heard else { waker.release(); return }
+    let ending: i32 = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd.raw_fd(), .None => -1 }
+    let app = pf.mac.start_app()
+    let l = Lines {
+        orders: std.sync.Channel.unbounded(), chores: std.sync.Channel.unbounded(), letters: std.sync.Channel.unbounded(), inbox: std.sync.Channel.unbounded()
+        wanted: std.sync.Atomic.new(0), locked: std.sync.Atomic.new(false)
+    }
+    // The only way to hand a thread something it changes.
+    let given: std.sync.Channel<std.sys.Poller> = std.sync.Channel.unbounded()
+    let _ = given.send(poll)
+    let path = pf.core.socket()
+    scope {
+        let draws = fork { let _ = pf.scene.play(l.orders) { move a => l.mail(.Scene { answer: a }) } }
+        let films = fork { work(l.chores, l.wanted, l.locked) { move r => l.mail(.Lock { report: r }) } }
+        let talks = fork { if (try { given.recv()? }) is .Ok(p) { let poll = p; serve(mut poll, ending, path, l.letters) { move m => l.mail(move m) } } }
+        reign(app, l, waker)
+        farewell()
+        // Never reached: the program has ended.
+        draws.join_ok()
+        films.join_ok()
+        talks.join_ok()
+    }
+    waker.release()
+    std.sys.Signals.close(move watcher) ?? ()
+    std.sync.Channel.release(move given)
+    let Lines { orders, chores, letters, inbox, .. } = move l
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move letters)
+    std.sync.Channel.release(move inbox)
+}
+
+priv fn Lines.mail(l: Lines, move m: Mail) needs { pf.mac.Objc, pf.mac.App } { let _ = l.inbox.send(move m); pf.mac.post(MAIL) }
+
+/// What is on screen, and what the system says about it.
+priv struct Stage {
+    receiver: pf.mac.Id
+    video: Video
+    /// Windows of the scene that plays.
+    desk: pf.mac.Desktop = pf.mac.Desktop.none()
+    scene: Option<pf.core.Item> = .None
+    /// Of the newest scene; answers about older ones do not count.
+    ticket: u64 = 0
+    loading: bool = false
+    /// The movie under a new scene goes a moment after the scene has come.
+    unveil_at: Option<f64> = .None
+    lock_item: Option<pf.core.Item> = .None
+    lock_size: (u64, u64)
+    lock_ticket: u64 = 0
+    lock_done: u64 = 0
+    still: str = ""
+    screens_at: Option<f64> = .None
+    asleep: bool = false
+    covered: bool = false
+    saving: bool = false
+    monitor: Option<pf.mac.Id> = .None
+    pressed: bool = false
+    activity: Option<pf.mac.Id> = .None
+}
+
+/// The main loop, until somebody quits.
+priv fn reign(app: pf.mac.Id, l: Lines, waker: std.sys.Waker) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Av, pf.mac.App, Files, Tv, Shell, pf.core.Me } {
+    let receiver = pf.mac.receiver()
+    let _ = Shell.add_ending(pf.mac.class(c"PaperFlowReceiver"), pf.mac.App.selector(c"applicationShouldTerminate:"), Shell.ending_imp(), c"Q@:@")
+    pf.mac.App.set_delegate(app, receiver)
+    observe(receiver)
+    let menu = Menu.open(receiver)
+    let b = Boss.new(pf.core.load_state(), std.sys.Clock.now())
+    let s = Stage { receiver, video: Video.new(receiver), saving: on_battery(), lock_size: (0, 0) }
+    s.video.mute(b.state.muted)
+    let shown = ""
+    if pf.core.load_record().wants_running && b.can_start() {
+        b.start(.None, .None, clock())
+        b.woke(clock())
+    } else {
+        // A run that crashed must not leave our movies in Apple's place.
+        b.acts.push(.Remember { on: false })
+        if give_back() { restart() }
+        restore_pictures()
+    }
+    loop {
+        let now = clock()
+        b.tick(now)
+        s.video.tick(now)
+        if s.unveil_at is .Some(t) && now >= t { s.unveil_at = .None; if s.scene is .Some(_) { s.video.hide() } }
+        if s.screens_at is .Some(t) && now >= t {
+            s.screens_at = .None
+            if s.lock_item is .Some(i) && i.is_scene() && biggest_screen() != s.lock_size { s.lock(l, .Some(i.clone())) }
+        }
+        // Carrying one out may lead to another.
+        while !b.acts.is_empty() {
+            let a = b.acts.remove(0) ?? { break }
+            s.carry_out(l, b, a, now)
+        }
+        // The menu and the settings app hear of it when anything is different.
+        let status = std.json.encode(b.status(s.lock_ticket != s.lock_done))
+        let looks = "$status${line(b, .Desktop)}${line(b, .Lock)}${b.can_start()}${together(b.state)}${b.can_move(.Desktop)}${b.can_move(.Lock)}"
+        if looks != shown {
+            menu.refresh(b)
+            let _ = l.letters.send(Letter { guest: .None, bytes: pf.core.frame("", .Status, status) })
+            waker.wake()
+            shown = looks
+        }
+        let due = sooner(sooner(b.due(), s.video.due()), sooner(s.unveil_at, s.screens_at))
+        let signal = pf.mac.wait(app, match due { .Some(t) => .Some(std.f64.max(t - clock(), 0.0)), .None => .None })
+        let now = clock()
+        match signal {
+            .None => {}
+            .Some(.Post { kind }) => {
+                if kind == POWER { s.power(l, b) }
+                loop {
+                    let m = match l.inbox.try_recv() { .Ok(m) => m, .Err(_) => break }
+                    if !s.open_mail(l, mut b, waker, move m, now) { return }
+                }
+            }
+            .Some(.Note { name }) => { let n = pf.mac.text(name); pf.mac.Objc.release(name); s.hear(l, mut b, n, now) }
+            .Some(.Watch { .. }) => {
+                if s.video.changed() && b.current(.Desktop) is .Some(i) { b.fail_at(i.id, .Desktop, "Couldn’t play “${i.name()}”.", now) }
+            }
+            .Some(.Button { down }) => {
+                if down != s.pressed && (!down || on_desktop()) { s.pressed = down; let _ = l.orders.send(.Button { down }) }
+            }
+            .Some(.Action { tag }) => {
+                if tag == QUIT { b.stop(); while !b.acts.is_empty() { let a = b.acts.remove(0) ?? { break }; s.carry_out(l, b, a, now) }; pf.core.change_record() { mut r => r.wants_running = false }; return }
+                choose(mut b, tag, now)
+            }
+        }
+    }
+}
+
+priv fn choose(mut b: Boss, tag: i64, now: f64) needs { pf.core.Where, std.sys.Fs, std.sys.Process } {
+    match tag {
+        1 => open_settings()
+        2 => if b.running { b.stop() } else { b.start(.None, .None, now) }
+        3 => { let on = !b.paused; b.pause(on, now) }
+        4 => { let p: Option<pf.core.Place> = if together(b.state) { .None } else { .Some(.Desktop) }; b.next(p, now) }
+        5 => b.next(.Some(.Lock), now)
+        6 => mute(mut b, !b.state.muted, now)
+        _ => {}
+    }
+}
+
+priv fn mute(mut b: Boss, on: bool, now: f64) needs { pf.core.Where, std.sys.Fs } {
+    let fresh = pf.core.State { muted: on, ..b.state.clone() }
+    if pf.core.save_state(mut fresh) { b.adopt(fresh, now) }
+}
+
+/// The settings app holds this program in its Contents/Library/LoginItems.
+priv fn open_settings() needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    let args: Vec<str> = match try { me.find("/Contents/Library/LoginItems/")? } { .Ok(i) => [me[0..i].clone()], .Err(_) => ["-b", pf.core.APP_ID.clone()] }
+    let _ = try { std.sys.Process.run_status(std.sys.Command { args, ..std.sys.command("/usr/bin/open") })? }
+}
+
+/// Handles one message; false when it is time to go.
+priv fn Stage.open_mail(mut s: Stage, l: Lines, mut b: Boss, waker: std.sys.Waker, move m: Mail, now: f64) -> bool needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Av, pf.mac.App, Tv, Shell } {
+    match move m {
+        .Terminate => return false
+        .Command { guest, id, text } => {
+            let bad: Option<str> = .None
+            let quit = false
+            match pf.core.Command.read(text) {
+                .None => bad = .Some("The wallpaper service didn’t understand that request. Update PaperFlow.")
+                .Some(c) => match move c {
+                    .Commit { state } => {
+                        // Sound belongs to this program; the menu may have changed it meanwhile.
+                        let fresh = pf.core.State { muted: b.state.muted, revision: b.state.revision, ..state }
+                        if pf.core.save_state(mut fresh) { b.adopt(fresh, now) } else { bad = .Some("Couldn’t save your library.") }
+                    }
+                    .Start { item: .Some(i), target } => b.play(i, target, now)
+                    .Start { target, .. } => b.start(.None, target, now)
+                    .Stop => b.stop()
+                    .Pause => b.pause(true, now)
+                    .Resume => b.pause(false, now)
+                    .Next { target } => b.next(target, now)
+                    .Previous { target } => b.previous(target, now)
+                    .SetMuted { on } => mute(mut b, on, now)
+                    .Quit => quit = true
+                    .Status => {}
+                }
+            }
+            if quit { b.stop() }
+            while !b.acts.is_empty() { let a = b.acts.remove(0) ?? { break }; s.carry_out(l, b, a, now) }
+            let bytes = match bad {
+                .Some(why) => pf.core.frame(id, .Error, why)
+                .None => pf.core.frame(id, .Reply, std.json.encode(b.status(s.lock_ticket != s.lock_done)))
+            }
+            let _ = l.letters.send(Letter { guest: .Some(guest), bytes })
+            waker.wake()
+            if quit {
+                pf.core.change_record() { mut r => r.wants_running = false }
+                // The answer goes out first.
+                std.sys.Clock.sleep(std.time.millis(100))
+                return false
+            }
+        }
+        .Scene { answer } => match move answer {
+            .Ready { ticket, warnings } => {
+                if ticket != s.ticket || s.scene is .None { return true }
+                for w in warnings { std.sys.Stdio.eprintln("PaperFlow: $w") }
+                s.loading = false
+                if s.desk.panes.is_empty() { s.desk = pf.mac.Desktop.open(c"CAMetalLayer"); s.covered = false }
+                let _ = l.orders.send(.Screens { all: s.desk.screens() })
+                s.settle(l, b)
+                s.unveil_at = .Some(now + 0.3)
+            }
+            .Failed { ticket, why } => {
+                if ticket == s.ticket && s.scene is .Some(i) { b.fail_at(i.id, .Desktop, "Couldn’t play “${i.name()}”. $why", now) }
+            }
+        }
+        .Lock { report } => {
+            let t = match report { .Done { ticket } => ticket, .Still { ticket, .. } => ticket, .Failed { ticket, .. } => ticket }
+            if t != s.lock_ticket { return true }
+            s.lock_done = t
+            match move report {
+                .Done { .. } => {}
+                .Still { path, .. } => { s.still = path; show_picture(s.still) }
+                .Failed { why, film, .. } => {
+                    if film && s.lock_item is .Some(i) { b.fail_at(i.id, .Lock, why, now) } else if b.running { b.message = .Some(why) }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn Stage.carry_out(mut s: Stage, l: Lines, b: Boss, a: Act, now: f64) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Av, pf.mac.App, Tv, Shell } {
+    match a {
+        .Desktop { item: .None } => { s.video.hide(); s.end_scene(l) }
+        .Desktop { item: .Some(i) } => {
+            if !i.is_scene() {
+                s.end_scene(l)
+                s.video.show(i.path)
+                s.video.pause(b.paused)
+                return
+            }
+            // What is there stays until the scene has been read.
+            s.ticket += 1
+            s.scene = .Some(i.clone())
+            s.loading = true
+            s.settle(l, b)
+            let _ = l.orders.send(.Load { ticket: s.ticket, path: i.path.clone() })
+        }
+        .Lock { item } => s.lock(l, item.clone())
+        .Paused { on } => { s.video.pause(on); s.settle(l, b) }
+        .Settings => { if s.video.muted != b.state.muted { s.video.mute(b.state.muted) }; s.settle(l, b) }
+        .Remember { on } => pf.core.change_record() { mut r => r.wants_running = on }
+        .Running { on } => {
+            let process = pf.mac.Av.process(pf.mac.class(c"NSProcessInfo"))
+            if s.activity is .Some(a) { Shell.end(process, a); pf.mac.Objc.release(a); s.activity = .None }
+            // Keeps the system from slowing the wallpaper down as if nobody looked; the Mac may still sleep.
+            if on { pf.mac.pooled() { s.activity = .Some(pf.mac.Objc.retain(Shell.begin(process, 0x00EFFFFF, pf.mac.word("Playing live wallpaper")))) } }
+            let _ = now
+        }
+    }
+}
+
+priv fn Stage.end_scene(mut s: Stage, l: Lines) needs { pf.mac.Objc, pf.mac.App } {
+    if s.scene is .None { return }
+    s.scene = .None
+    s.loading = false
+    s.unveil_at = .None
+    s.ticket += 1
+    let _ = l.orders.send(.Unload)
+    let _ = l.orders.send(.Screens { all: [] })
+    s.desk.close()
+    s.listen_to_buttons()
+}
+
+/// Orders something for the lock screen, or gives it back to Apple.
+priv fn Stage.lock(mut s: Stage, l: Lines, item: Option<pf.core.Item>) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.App, Shell } {
+    s.lock_ticket += 1
+    l.wanted.store(s.lock_ticket, .Release)
+    s.lock_item = item.clone()
+    let .Some(i) = item else {
+        s.lock_done = s.lock_ticket
+        s.still = ""
+        if give_back() { restart() }
+        restore_pictures()
+        return
+    }
+    s.lock_size = biggest_screen()
+    let (w, h) = s.lock_size
+    let _ = l.chores.send(if i.is_scene() { .Scene { ticket: s.lock_ticket, item: i.clone(), w, h } } else { .Movie { ticket: s.lock_ticket, path: i.path.clone() } })
+}
+
+/// Tells the render thread how to show the scene now. On battery, or in Low Power Mode, it pauses or
+/// runs slower and smaller, as chosen; what nobody can see is not drawn at all.
+priv fn Stage.settle(mut s: Stage, l: Lines, b: Boss) needs { pf.mac.Objc, pf.mac.App } {
+    let .Some(i) = s.scene else { return }
+    let visible = !l.locked.load(.Acquire) && !s.covered && !s.asleep
+    let _ = l.orders.send(.Set { settings: rules(b.state, i.id, b.paused, s.saving, visible) })
+    s.listen_to_buttons()
+}
+
+pub fn rules(state: pf.core.State, id: str, paused: bool, saving: bool, visible: bool) -> pf.scene.Settings {
+    let (o, p) = (state.options(id), state.power)
+    let fps = o.fps ?? state.scene_fps
+    if p.frame_rate_cap is .Some(cap) { fps = std.num.min(fps, std.num.max(cap, 1)) }
+    let less = saving && p.battery_mode is .ReducedQuality
+    pf.scene.Settings {
+        playing: !paused && !(saving && p.battery_mode is .Pause)
+        visible
+        fps: std.num.max(if less { std.num.min(fps, p.battery_fps) } else { fps }, 1).to_f32()
+        scale: (if less { std.f64.min(o.render_scale, p.battery_render_scale) } else { o.render_scale }).to_f32()
+        fit: match o.fit_mode { .Fill => .Fill, .Fit => .Fit, .Stretch => .Stretch, .None => .Unscaled, .MatchBlurred => .Blurred }
+        // The sliders go from 0 to 1; the renderer wants the way from the middle.
+        pan: [(o.pan_x - 0.5).to_f32(), (o.pan_y - 0.5).to_f32()]
+        zoom: o.zoom.to_f32()
+        muted: state.muted
+        volume: o.volume.to_f32()
+        listens: o.audio_response
+        props: [(k.clone(), v.json()) for (k, v) in o.properties.entries()]
+    }
+}
+
+/// Scripts may let a clock be dragged, so presses on the bare desktop go to the scene.
+priv fn Stage.listen_to_buttons(mut s: Stage) needs { pf.mac.Objc, pf.mac.App } {
+    let on = s.scene is .Some(_) && !s.covered && !s.asleep
+    let events = pf.mac.class(c"NSEvent")
+    if on && s.monitor is .None {
+        // shortcut: every start of listening makes a new block of 56 bytes that stays; nothing to worry
+        // about below millions of window changes.
+        if pf.mac.App.monitor(events, 6, pf.mac.button_block()) is .Some(m) { s.monitor = .Some(pf.mac.Objc.retain(m)) }
+    }
+    if !on && s.monitor is .Some(m) { pf.mac.App.unmonitor(events, m); pf.mac.Objc.release(m); s.monitor = .None }
+}
+
+/// Whether the pointer is over the desktop and not over some window.
+priv fn on_desktop() -> bool needs { pf.mac.Objc, pf.mac.Av, pf.mac.App, Shell } {
+    let pool = pf.mac.Objc.pool_push()
+    defer pf.mac.Objc.pool_pop(pool)
+    let n = Shell.window_at(pf.mac.class(c"NSWindow"), Shell.mouse(pf.mac.class(c"NSEvent")), 0)
+    if n <= 0 { return true }
+    let .Some(all) = Shell.window_info(8, n.to_u32()) else { return true }
+    defer pf.mac.Av.cf_release(all)
+    if pf.mac.Objc.count(all) == 0 { return true }
+    match pf.mac.Objc.value(pf.mac.Objc.item(all, 0), pf.mac.word("kCGWindowLayer")) { .Some(v) => pf.mac.App.integer(v) <= pf.mac.App.level(18).to_i64(), .None => true }
+}
+
+/// Something the system announced.
+priv fn Stage.hear(mut s: Stage, l: Lines, mut b: Boss, name: str, now: f64) needs { std.sys.Host, pf.core.Where, pf.mac.Objc, pf.mac.Av, pf.mac.App, Tv, Shell } {
+    match name {
+        "NSWindowDidChangeOcclusionStateNotification" => {
+            s.video.look(now)
+            let covered = s.desk.covered()
+            if covered != s.covered { s.covered = covered; s.settle(l, b) }
+        }
+        "NSApplicationDidChangeScreenParametersNotification" => {
+            s.video.screens_changed()
+            if !s.desk.panes.is_empty() {
+                s.desk.rebuild()
+                s.covered = false
+                let _ = l.orders.send(.Screens { all: s.desk.screens() })
+                s.settle(l, b)
+            }
+            // Several of these come for one change.
+            s.screens_at = .Some(now + 3.0)
+            if !s.still.is_empty() { show_picture(s.still) }
+        }
+        "NSWorkspaceActiveSpaceDidChangeNotification" => { if !s.still.is_empty() { show_picture(s.still) } }
+        "NSWorkspaceScreensDidSleepNotification" | "NSWorkspaceWillSleepNotification" => { s.asleep = true; s.video.sleep(); s.settle(l, b) }
+        "NSWorkspaceScreensDidWakeNotification" | "NSWorkspaceDidWakeNotification" => {
+            s.asleep = false
+            s.video.wake(now)
+            s.settle(l, b)
+            if name == "NSWorkspaceDidWakeNotification" { b.woke(now) }
+        }
+        "com.apple.screenIsLocked" | "com.apple.screenIsUnlocked" => {
+            let on = name == "com.apple.screenIsLocked"
+            l.locked.store(on, .Release)
+            s.video.lock(on, now)
+            s.settle(l, b)
+            // The system's player turns black at the next lock unless it starts afresh.
+            if !on && !pf.core.load_record().aerial_slots.is_empty() { restart() }
+        }
+        "NSProcessInfoPowerStateDidChangeNotification" => s.power(l, b)
+        _ => {}
+    }
+}
+
+priv fn Stage.power(mut s: Stage, l: Lines, b: Boss) needs { pf.mac.Objc, pf.mac.Av, pf.mac.App, Shell } {
+    let saving = on_battery()
+    if saving != s.saving { s.saving = saving; s.settle(l, b) }
+}
+
+/// Whether the Mac runs on its battery or in Low Power Mode.
+priv fn on_battery() -> bool needs { pf.mac.Objc, pf.mac.Av, Shell } {
+    if Shell.low_power(pf.mac.Av.process(pf.mac.class(c"NSProcessInfo"))) { return true }
+    let .Some(info) = Shell.power() else { return false }
+    defer pf.mac.Av.cf_release(info)
+    match Shell.power_kind(info) { .Some(k) => pf.mac.text(k) == "Battery Power", .None => false }
+}
+
+priv fn observe(receiver: pf.mac.Id) needs { pf.mac.Objc, pf.mac.App, Shell } {
+    let pool = pf.mac.Objc.pool_push()
+    let note = pf.mac.App.selector(c"note:")
+    let here = pf.mac.App.center(pf.mac.class(c"NSNotificationCenter"))
+    for n in ["NSApplicationDidChangeScreenParametersNotification", "NSWindowDidChangeOcclusionStateNotification", "NSProcessInfoPowerStateDidChangeNotification"] {
+        pf.mac.App.observe(here, receiver, note, pf.mac.word(n), .None)
+    }
+    let workspace = pf.mac.App.workspace_center(pf.mac.App.workspace(pf.mac.class(c"NSWorkspace")))
+    for n in ["NSWorkspaceScreensDidSleepNotification", "NSWorkspaceWillSleepNotification", "NSWorkspaceScreensDidWakeNotification", "NSWorkspaceDidWakeNotification", "NSWorkspaceActiveSpaceDidChangeNotification"] {
+        pf.mac.App.observe(workspace, receiver, note, pf.mac.word(n), .None)
+    }
+    // 4 is "at once": others are held back from programs in the background, like this one.
+    let everyone = pf.mac.App.center(pf.mac.class(c"NSDistributedNotificationCenter"))
+    for n in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] { pf.mac.App.observe_all(everyone, receiver, note, pf.mac.word(n), .None, 4) }
+    if Shell.power_watch(Shell.power_imp(), 0) is .Some(source) { Shell.add_source(Shell.main_loop(), source, pf.mac.word("kCFRunLoopDefaultMode")) }
+    pf.mac.Objc.pool_pop(pool)
+}
+
+/// The size of the largest screen in pixels, even as movies need it.
+priv fn biggest_screen() -> (u64, u64) needs { pf.mac.Objc, pf.mac.App } {
+    let best: (u64, u64) = (0, 0)
+    let pool = pf.mac.Objc.pool_push()
+    let all = pf.mac.App.screens(pf.mac.class(c"NSScreen"))
+    for i in 0..pf.mac.Objc.count(all) {
+        let (r, k) = (pf.mac.App.frame(pf.mac.Objc.item(all, i)), pf.mac.App.scale(pf.mac.Objc.item(all, i)))
+        let size = (std.f64.round(r.w * k).to_u64() / 2 * 2, std.f64.round(r.h * k).to_u64() / 2 * 2)
+        if size.0 * size.1 > best.0 * best.1 { best = size }
+    }
+    pf.mac.Objc.pool_pop(pool)
+    if best.0 == 0 { (1920, 1080) } else { best }
+}
+
+/// Before macOS 26: makes the picture at `path` the desktop picture, which the lock screen shows too.
+priv fn show_picture(path: str) needs { pf.core.Where, std.sys.Fs, pf.mac.Objc, pf.mac.App, Shell } {
+    let pool = pf.mac.Objc.pool_push()
+    let space = pf.mac.App.workspace(pf.mac.class(c"NSWorkspace"))
+    let all = pf.mac.App.screens(pf.mac.class(c"NSScreen"))
+    let url = pf.mac.Objc.file_url(pf.mac.class(c"NSURL"), pf.mac.word(path))
+    // Written down once: later the pictures in place are ours.
+    let known = !pf.core.load_record().originals.is_empty()
+    let before: Map<str, pf.core.Original> = Map.new()
+    for i in 0..pf.mac.Objc.count(all) {
+        let screen = pf.mac.Objc.item(all, i)
+        let .Some(old) = Shell.picture(space, screen) else { continue }
+        let text = pf.mac.text(Shell.url_text(old))
+        if text == pf.mac.text(Shell.url_text(url)) { continue }
+        if !known && !text.contains("LiveWallpaper/Stills/") {
+            let scaling: u64 = 3
+            let clip = true
+            if Shell.picture_options(space, screen) is .Some(o) {
+                if pf.mac.Objc.value(o, pf.mac.word(SCALING)) is .Some(v) { scaling = pf.mac.App.integer(v).to_u64() }
+                if pf.mac.Objc.value(o, pf.mac.word(CLIPPING)) is .Some(v) { clip = pf.mac.App.integer(v) != 0 }
+            }
+            before.insert("${pf.mac.screen_number(screen)}", pf.core.Original { url: text, scaling, allow_clipping: clip })
+        }
+        set_picture(space, screen, url, 3, true)
+    }
+    if !before.is_empty() { pf.core.change_record() { mut r => r.originals = before.clone() } }
+    let folder = path[0..path.rfind("/") ?? 0].clone()
+    for f in std.sys.Fs.list(folder) ?? [] { if "$folder/${f.name}" != path { let _ = try { std.sys.Fs.remove("$folder/${f.name}")? } } }
+    pf.mac.Objc.pool_pop(pool)
+}
+
+priv const SCALING: str = "NSWorkspaceDesktopImageScalingKey"
+priv const CLIPPING: str = "NSWorkspaceDesktopImageAllowClippingKey"
+
+priv fn set_picture(space: pf.mac.Id, screen: pf.mac.Id, url: pf.mac.Id, scaling: u64, clip: bool) needs { pf.mac.Objc, Shell } {
+    let options = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMutableDictionary")))
+    pf.mac.Objc.put(options, pf.mac.Objc.integer(pf.mac.class(c"NSNumber"), scaling.to_i64()), pf.mac.word(SCALING))
+    pf.mac.Objc.put(options, pf.mac.Objc.boolean(pf.mac.class(c"NSNumber"), clip), pf.mac.word(CLIPPING))
+    let _ = Shell.set_picture(space, url, screen, options, .None)
+}
+
+/// Puts back the desktop pictures that `show_picture` replaced.
+priv fn restore_pictures() needs { pf.core.Where, std.sys.Fs, pf.mac.Objc, pf.mac.App, Shell } {
+    let was = pf.core.load_record().originals
+    if was.is_empty() { return }
+    let pool = pf.mac.Objc.pool_push()
+    let space = pf.mac.App.workspace(pf.mac.class(c"NSWorkspace"))
+    let all = pf.mac.App.screens(pf.mac.class(c"NSScreen"))
+    for i in 0..pf.mac.Objc.count(all) {
+        let screen = pf.mac.Objc.item(all, i)
+        if was.get_view("${pf.mac.screen_number(screen)}") is .Some(o) && Shell.url(pf.mac.class(c"NSURL"), pf.mac.word(o.url)) is .Some(url) { set_picture(space, screen, url, o.scaling, o.allow_clipping) }
+    }
+    pf.core.change_record() { mut r => r.originals = Map.new() }
+    let _ = try { std.sys.Fs.remove_tree("${pf.core.support()}/Stills")? }
+    pf.mac.Objc.pool_pop(pool)
+}
+
+test "battery rules and options reach the scene" {
+    let s = pf.core.State { scene_fps: 60, muted: false }
+    s.scene_options.insert("A", pf.core.SceneOptions { pan_x: 0.75, render_scale: 0.8, properties: Map.new() })
+    let full = rules(s, "A", false, false, true)
+    assert full.fps == 60.0 && full.scale == 0.8 && full.pan == [0.25, 0.0] && full.playing
+    let less = rules(s, "A", false, true, true)
+    assert less.fps == 24.0 && less.scale == 0.5 && less.playing
+    s.power.battery_mode = .Pause
+    assert !rules(s, "A", false, true, true).playing && rules(s, "A", false, false, true).playing
+    s.power.frame_rate_cap = .Some(15)
+    assert rules(s, "B", false, false, true).fps == 15.0
+}

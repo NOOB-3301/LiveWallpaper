@@ -1,0 +1,242 @@
+/// What the Mac plays, as levels for scenes that move with music. The system hands copies of the
+/// sound to `hear`, on its own thread, which only puts them in a ring; the render thread looks at the
+/// newest thirtieth of a second when it draws. Nothing is recorded or kept.
+namespace pf.scene
+
+pub shareable extern service Ear {
+    @objc("initStereoGlobalTapButExcludeProcesses:") fn tap(o: pf.mac.Id, except: pf.mac.Id) -> pf.mac.Id;
+    @objc("setPrivate:") fn set_private(t: pf.mac.Id, on: bool);
+    @objc("UUID") fn uuid(t: pf.mac.Id) -> pf.mac.Id;
+    @objc("UUIDString") fn uuid_text(u: pf.mac.Id) -> pf.mac.Id;
+    fn open_tap(description: pf.mac.Id, mut id: u32) -> i32 = "AudioHardwareCreateProcessTap"
+    fn close_tap(id: u32) -> i32 = "AudioHardwareDestroyProcessTap"
+    fn open_device(about: pf.mac.Id, mut id: u32) -> i32 = "AudioHardwareCreateAggregateDevice"
+    fn close_device(id: u32) -> i32 = "AudioHardwareDestroyAggregateDevice"
+    fn format(o: u32, at: Address, a: u32, b: u64, mut size: u32, mut out: Format) -> i32 = "AudioObjectGetPropertyData"
+    fn number(o: u32, at: Address, a: u32, b: u64, mut size: u32, mut out: u32) -> i32 = "AudioObjectGetPropertyData"
+    fn object(o: u32, at: Address, a: u32, b: u64, mut size: u32, mut out: u64) -> i32 = "AudioObjectGetPropertyData"
+    @c_symbol("pf_hear") fn hear_imp() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>;
+    fn listen(device: u32, f: std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>, ring: u64, mut id: u64) -> i32 = "AudioDeviceCreateIOProcID"
+    fn unlisten(device: u32, id: u64) -> i32 = "AudioDeviceDestroyIOProcID"
+    fn start(device: u32, id: u64) -> i32 = "AudioDeviceStart"
+    fn stop(device: u32, id: u64) -> i32 = "AudioDeviceStop"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn words(@ptr mut to: [u64], from_: u64, bytes: u64) -> u64 = "memcpy"
+    fn put_words(to: u64, @ptr from_: [u64], bytes: u64) -> u64 = "memcpy"
+    fn floats(@ptr mut to: [f32], from_: u64, bytes: u64) -> u64 = "memcpy"
+    fn move_bytes(to: u64, from_: u64, bytes: u64) -> u64 = "memcpy"
+}
+@derive(Copy) @repr(C) pub struct Address { selector: u32, scope: u32 = 0x676c6f62, element: u32 = 0 }
+@derive(Copy) @repr(C) pub struct Format { rate: f64 = 0.0, id: u32 = 0, flags: u32 = 0, packet: u32 = 0, per_packet: u32 = 0, frame: u32 = 0, channels: u32 = 0, bits: u32 = 0, spare: u32 = 0 }
+
+/// Bytes the ring keeps of each of up to two streams, after one word that counts all bytes so far.
+priv const RING: u64 = 65536
+
+/// Runs on the system's sound thread, where nothing may wait or ask for memory.
+@c_fn("pf_hear")
+pub fn hear_imp(_device: u32, _now: u64, input: u64, _at: u64, _out: u64, _out_at: u64, ring: u64) -> i32 {
+    provide { Ear } {
+        // How many buffers, then for each: channels and bytes in one word, and where they are.
+        let list: [u64; 5] = [0, 0, 0, 0, 0]
+        let _ = Ear.words(mut list, input, 24)
+        let n = std.num.min(list[0] & 0xffffffff, 2)
+        if n == 2 { let _ = Ear.words(mut list, input, 40) }
+        let count: [u64; 1] = [0]
+        let _ = Ear.words(mut count, ring, 8)
+        let bytes = list[1] >> 32
+        if n == 0 || bytes > RING { return 0 }
+        for i in 0..n {
+            let (from, base, at) = (list[2 + 2 * i], ring + 64 + i * RING, count[0] % RING)
+            if from == 0 || list[1 + 2 * i] >> 32 != bytes { continue }
+            let first = std.num.min(bytes, RING - at)
+            let _ = Ear.move_bytes(base + at, from, first)
+            let _ = Ear.move_bytes(base, from + first, bytes - first)
+        }
+        // A reader may see a few samples of the next block already; no one can tell in a bar graph.
+        let _ = Ear.put_words(ring, [count[0] + bytes], 8)
+    }
+    0
+}
+
+pub struct Ears {
+    priv tap: u32
+    priv device: u32
+    priv listener: u64
+    priv ring: u64
+    priv channels: u64
+    priv split: bool
+    priv seen: u64 = 0
+    priv quiet: u32 = 0
+    priv levels: [Vec<f32>; 2] = [[], []]
+    priv scope: Scope = Scope.new()
+}
+
+/// Starts listening; the first time ever the system asks for permission. `.None` when it cannot.
+pub fn Ears.open() -> Option<Ears> needs { pf.mac.Objc, Ear } {
+    let pool = pf.mac.Objc.pool_push()
+    defer pf.mac.Objc.pool_pop(pool)
+    let number = pf.mac.class(c"NSNumber")
+    let about = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMutableDictionary")))
+    let d = pf.mac.Objc.later(Ear.tap(pf.mac.Objc.alloc(pf.mac.class(c"CATapDescription")), pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSArray")))))
+    Ear.set_private(d, true)
+    let e = Ears { tap: 0, device: 0, listener: 0, ring: 0, channels: 0, split: false }
+    if Ear.open_tap(d, mut e.tap) != 0 { return .None }
+    let (f, size) = (Format {}, 40u32)
+    // 32-bit float samples, the only kind taps are known to give.
+    if Ear.format(e.tap, Address { selector: 0x74666d74 }, 0, 0, mut size, mut f) != 0 || f.id != 0x6c70636d || f.flags & 1 == 0 || f.channels == 0 { e.close(); return .None }
+    e.channels = f.channels.to_u64()
+    e.split = f.flags & 32 != 0
+    let source = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMutableDictionary")))
+    let uid = Ear.uuid_text(Ear.uuid(d))
+    pf.mac.Objc.put(source, uid, pf.mac.word("uid"))
+    pf.mac.Objc.put(source, pf.mac.Objc.boolean(number, true), pf.mac.word("drift"))
+    pf.mac.Objc.put(about, pf.mac.word("PaperFlow audio response"), pf.mac.word("name"))
+    pf.mac.Objc.put(about, pf.mac.word("PaperFlow-${pf.mac.text(uid)}"), pf.mac.word("uid"))
+    pf.mac.Objc.put(about, pf.mac.Objc.boolean(number, true), pf.mac.word("private"))
+    pf.mac.Objc.put(about, pf.mac.Objc.boolean(number, false), pf.mac.word("stacked"))
+    pf.mac.Objc.put(about, pf.mac.Objc.boolean(number, true), pf.mac.word("tapautostart"))
+    pf.mac.Objc.put(about, array_of(source), pf.mac.word("taps"))
+    if speaker() is .Some(uid) {
+        pf.mac.Objc.put(about, uid, pf.mac.word("master"))
+        pf.mac.Objc.put(about, array_of(pf.mac.Objc.one(pf.mac.class(c"NSDictionary"), uid, pf.mac.word("uid"))), pf.mac.word("subdevices"))
+    }
+    e.ring = Ear.calloc(1, 64 + 2 * RING)
+    let ok = Ear.open_device(about, mut e.device) == 0 && Ear.listen(e.device, Ear.hear_imp(), e.ring, mut e.listener) == 0 && Ear.start(e.device, e.listener) == 0
+    if !ok { e.close(); return .None }
+    .Some(e)
+}
+
+priv fn array_of(o: pf.mac.Id) -> pf.mac.Id needs { pf.mac.Objc } {
+    let l = pf.mac.Objc.later(pf.mac.Objc.make(pf.mac.class(c"NSMutableArray")))
+    pf.mac.Objc.add(l, o)
+    l
+}
+
+/// The name of the device the system plays on.
+priv fn speaker() -> Option<pf.mac.Id> needs { pf.mac.Objc, Ear } {
+    let (id, size) = (0u32, 4u32)
+    if Ear.number(1, Address { selector: 0x734f7574 }, 0, 0, mut size, mut id) != 0 { return .None }
+    let raw: u64 = 0
+    size = 8
+    if Ear.object(id, Address { selector: 0x75696420 }, 0, 0, mut size, mut raw) != 0 { return .None }
+    .Some(pf.mac.Objc.later(pf.mac.from_raw(raw)?))
+}
+
+pub fn Ears.close(mut e: Ears) needs { Ear } {
+    if e.listener != 0 { let _ = Ear.stop(e.device, e.listener); let _ = Ear.unlisten(e.device, e.listener) }
+    if e.device != 0 { let _ = Ear.close_device(e.device) }
+    if e.tap != 0 { let _ = Ear.close_tap(e.tap) }
+    if e.ring != 0 { Ear.free(e.ring) }
+    e.listener = 0
+    e.device = 0
+    e.tap = 0
+    e.ring = 0
+}
+
+/// 64 levels from low to high for the left and the right, 0 to 1.
+pub fn Ears.levels(mut e: Ears) -> [Vec<f32>; 2] needs { Ear } {
+    let count: [u64; 1] = [0]
+    let _ = Ear.words(mut count, e.ring, 8)
+    let width = if e.split { 1 } else { e.channels }
+    let bytes = WINDOW * 4 * width
+    if count[0] == e.seen || count[0] < bytes {
+        // Frames can come faster than sound does; only a longer gap is silence.
+        e.quiet += 1
+        if e.quiet > 12 || e.levels[0].is_empty() { e.levels = [Vec.filled(BANDS, 0.0), Vec.filled(BANDS, 0.0)]; e.quiet = 0 }
+        return [e.levels[0].clone(), e.levels[1].clone()]
+    }
+    e.seen = count[0]
+    e.quiet = 0
+    let streams: [Vec<f32>; 2] = [[], []]
+    let sides: u64 = if e.split && e.channels > 1 { 2 } else { 1 }
+    for i in 0..sides {
+        let raw: Vec<f32> = Vec.filled(WINDOW * width, 0.0)
+        let (at, base) = ((count[0] - bytes) % RING, e.ring + 64 + i * RING)
+        let first = std.num.min(bytes, RING - at)
+        let _ = Ear.floats(mut raw, base + at, first)
+        if first < bytes { let _ = Ear.floats(mut raw[first / 4..], base, bytes - first) }
+        if e.split { streams[i] = raw } else {
+            streams = [[raw[f * width] for f in 0..WINDOW], [raw[f * width + std.num.min(1, width - 1)] for f in 0..WINDOW]]
+        }
+    }
+    if e.split && e.channels == 1 { streams[1] = streams[0].clone() }
+    e.levels = e.scope.levels(streams[0], streams[1])
+    [e.levels[0].clone(), e.levels[1].clone()]
+}
+
+pub const BANDS: u64 = 64
+/// Samples looked at, a thirtieth of a second.
+priv const WINDOW: u64 = 1600
+priv const SIZE: u64 = 2048
+
+/// Tables for turning samples into levels.
+pub struct Scope { priv hann: Vec<f32>, priv turn: Vec<[f32; 2]>, priv edges: Vec<u64> }
+
+pub fn Scope.new() -> Scope {
+    let tau = 6.283185307179586
+    let edges: Vec<u64> = [1]
+    for b in 1..BANDS + 1 { edges.push(std.num.max(std.f64.floor(std.f64.pow(1023.0, b.to_f64() / 64.0)).to_u64(), edges[b - 1] + 1)) }
+    Scope {
+        hann: [(0.5 - 0.5 * std.f64.cos(tau * i.to_f64() / WINDOW.to_f64())).to_f32() for i in 0..WINDOW]
+        turn: [[std.f64.cos(tau * i.to_f64() / SIZE.to_f64()).to_f32(), -std.f64.sin(tau * i.to_f64() / SIZE.to_f64()).to_f32()] for i in 0..SIZE / 2]
+        edges
+    }
+}
+
+/// Both sides in one transform: left as the real part, right as the imaginary one.
+pub fn Scope.levels(s: Scope, left: Vec<f32>, right: Vec<f32>) -> [Vec<f32>; 2] {
+    let x: Vec<[f32; 2]> = Vec.filled(SIZE, [0.0, 0.0])
+    for i in 0..WINDOW {
+        // 11 bits, back to front.
+        x[i.reverse_bits() >> 53] = [safe(left[i]) * s.hann[i], safe(right[i]) * s.hann[i]]
+    }
+    let half: u64 = 1
+    while half < SIZE {
+        let step = SIZE / 2 / half
+        let at: u64 = 0
+        while at < SIZE {
+            for k in 0..half {
+                let (w, a, b) = (s.turn[k * step], x[at + k], x[at + k + half])
+                let (r, i) = (b[0] * w[0] - b[1] * w[1], b[0] * w[1] + b[1] * w[0])
+                x[at + k] = [a[0] + r, a[1] + i]
+                x[at + k + half] = [a[0] - r, a[1] - i]
+            }
+            at += half * 2
+        }
+        half *= 2
+    }
+    let out: [Vec<f32>; 2] = [[], []]
+    for b in 0..BANDS {
+        let sum: [f32; 2] = [0.0, 0.0]
+        for k in s.edges[b]..s.edges[b + 1] {
+            let (p, q) = (x[k], x[SIZE - k])
+            sum[0] += std.f32.hypot(p[0] + q[0], p[1] - q[1])
+            sum[1] += std.f32.hypot(p[1] + q[1], q[0] - p[0])
+        }
+        // The window adds up to half its length, so a full sine gives 1.
+        for i in 0..2 { out[i].push(level(sum[i] / (s.edges[b + 1] - s.edges[b]).to_f32() / (WINDOW / 2).to_f32())) }
+    }
+    out
+}
+
+priv fn safe(v: f32) -> f32 { if v >= -1.0 && v <= 1.0 { v } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { 0.0 } }
+
+/// -60 dB to -10 dB as 0 to 1, squared: scenes expect loud bands high and quiet ones near nothing.
+priv fn level(amplitude: f32) -> f32 {
+    let db = 20.0 * std.f32.log10(std.f32.max(amplitude, 0.000001))
+    let x = std.f32.clamp((db + 60.0) / 50.0, 0.0, 1.0)
+    x * x
+}
+
+test "a tone lights its own band, on its own side" {
+    let s = Scope.new()
+    // Exactly bin 100 of 2048.
+    let tone: Vec<f32> = [std.f64.sin(6.283185307179586 * 100.0 * i.to_f64() / 2048.0).to_f32() for i in 0..1600]
+    let l = s.levels(tone, Vec.filled(1600, 0.0))
+    let band: u64 = 0
+    while s.edges[band + 1] <= 100 { band += 1 }
+    for b in 0..BANDS { assert l[0][b] <= l[0][band] && l[1][b] < 0.01 }
+    assert l[0][band] > 0.7 && l[0][0] < 0.05
+    assert s.edges[64] <= 1024
+}

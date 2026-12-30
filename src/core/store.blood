@@ -1,30 +1,39 @@
 /// Where things live, and the two files the service keeps.
 namespace pf.core
 
+/// The home folder, for every thread; tests have one of their own.
+pub shareable service Where { fn home() -> str; }
+pub layer Home: Where needs { Me } { fn home() -> str { Me.variable(c"HOME") ?? "" } }
+/// An empty folder that is not anybody's home.
+pub layer TestHome: Where needs { Me } { fn home() -> str { "/private/tmp/paperflow-test-${Me.uid()}" } }
+
 /// `~/Library/Application Support/LiveWallpaper`; the old name keeps everybody's library in place.
-pub fn support() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/LiveWallpaper" }
-pub fn library() -> str needs { std.sys.Env } { "${support()}/Library" }
-pub fn assets() -> str needs { std.sys.Env } { "${support()}/WallpaperEngineAssets" }
-pub fn backups() -> str needs { std.sys.Env } { "${support()}/Backups" }
+pub fn support() -> str needs { Where } { "${Where.home()}/Library/Application Support/LiveWallpaper" }
+pub fn library() -> str needs { Where } { "${support()}/Library" }
+pub fn assets() -> str needs { Where } { "${support()}/WallpaperEngineAssets" }
+pub fn backups() -> str needs { Where } { "${support()}/Backups" }
 /// Where the system keeps the Aerial movies that also play on the lock screen.
-pub fn aerials() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/com.apple.wallpaper/aerials/videos" }
+pub fn aerials() -> str needs { Where } { "${Where.home()}/Library/Application Support/com.apple.wallpaper/aerials/videos" }
 
 /// The socket between the two programs. A Unix socket's name must be shorter than 104 bytes.
-pub fn socket() -> str needs { std.sys.Env, std.sys.Fs, Me } {
+pub fn socket() -> str needs { Where, std.sys.Fs, Me } {
     let p = "${support()}/service.sock"
     if p.len() < 104 { return p }
     let folder = "/tmp/lw-${Me.uid()}"
     let _ = try { std.sys.Fs.create_dir_mode(folder, 0o700)? }
     "$folder/service.sock"
 }
-pub shareable extern service Me { fn uid() -> u32 = "getuid" }
+pub shareable extern service Me {
+    fn uid() -> u32 = "getuid"
+    fn variable(name: std.ffi.CStr) -> Option<str> = "getenv"
+}
 
 /// The bundle identifiers keep the old spelling: others would lose people's files and permissions.
 pub const APP_ID: str = "com.noob3301.LiveWallpaper"
 pub const SERVICE_ID: str = "com.noob3301.LiveWallpaper.service"
 pub const VERSION: str = "8.0.0"
 
-pub fn load_state() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn load_state() -> State needs { Where, std.sys.Fs, std.sys.Clock } {
     let file = "${support()}/state.json"
     let text = std.sys.Fs.read_text(file) ?? { return State {} }
     match try { State.read(text)? } {
@@ -38,14 +47,14 @@ pub fn load_state() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
 }
 
 /// Writes `s` as the next revision; false when the disk refuses.
-pub fn save_state(mut s: State) -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn save_state(mut s: State) -> bool needs { Where, std.sys.Fs } {
     s.revision += 1
     s.schema = 2
     s.normalize()
     write("${support()}/state.json", std.json.encode_pretty(s))
 }
 
-priv fn write(path: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn write(path: str, text: str) -> bool needs { Where, std.sys.Fs } {
     (try { std.sys.Fs.make_dir_all(support())?; std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }) is .Ok(_)
 }
 
@@ -65,12 +74,12 @@ pub struct Record {
     legacy_imported: bool = true
 }
 
-pub fn load_record() -> Record needs { std.sys.Env, std.sys.Fs } {
+pub fn load_record() -> Record needs { Where, std.sys.Fs } {
     std.json.decode(std.sys.Fs.read_text("${support()}/agent.json") ?? "{}") ?? Record {}
 }
 
 /// Changes the record while nobody else does.
-pub fn change_record(f: (mut Record) -> ()) needs { std.sys.Env, std.sys.Fs } {
+pub fn change_record(f: (mut Record) -> ()) needs { Where, std.sys.Fs } {
     let _ = try {
         std.sys.Fs.make_dir_all(support())?
         std.sys.Fs.with_lock("${support()}/agent.lock", .Exclusive) {
@@ -82,8 +91,7 @@ pub fn change_record(f: (mut Record) -> ()) needs { std.sys.Env, std.sys.Fs } {
 }
 
 test "a broken file is put aside, and a saved one comes back" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
-        std.sys.Env.Test.set("HOME", "/h")
+    provide { Me, std.sys.MemFs, TestHome, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all(support())?
         std.sys.Fs.write("${support()}/state.json", [123, 111])?
         assert load_state().items.is_empty() && !std.sys.Fs.exists("${support()}/state.json")?

@@ -35,7 +35,6 @@ pub enum Order {
     Screens { all: Vec<Screen> }
     Set { settings: Settings }
     Button { down: bool }
-    Bands { left: Vec<f32>, right: Vec<f32> }
     /// Ends the thread.
     Quit
 }
@@ -45,6 +44,8 @@ pub enum Answer { Ready { ticket: u64, warnings: Vec<str> }, Failed { ticket: u6
 priv struct Player {
     engine: Vec<Engine> = []
     sounds: Sounds = Sounds {}
+    /// One while a scene that listens is on screen.
+    ears: Vec<Ears> = []
     screens: Vec<Screen> = []
     s: Settings = Settings {}
     time: f32 = 0.0
@@ -73,7 +74,7 @@ pub fn open(path: str) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, 
 }
 
 /// The render thread. `answer` is called on it, once for every `Load`.
-pub fn play(orders: std.sync.Channel<Order>, answer: (move Answer) -> ()) -> Stats needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+pub fn play(orders: std.sync.Channel<Order>, answer: (move Answer) -> ()) -> Stats needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js, Ear } {
     let room = pf.mac.App.semaphore(2)
     let p = Player { room, shown: pf.mac.giver(room) }
     let next = std.sys.Clock.now()
@@ -105,15 +106,16 @@ pub fn play(orders: std.sync.Channel<Order>, answer: (move Answer) -> ()) -> Sta
     p.stats
 }
 
-priv fn Player.unload(mut p: Player) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av, pf.gpu.Metal, script.Js } {
+priv fn Player.unload(mut p: Player) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av, pf.gpu.Metal, script.Js, Ear } {
     p.sounds.close()
+    p.listen(false)
     p.settle()
     while !p.engine.is_empty() { (p.engine.pop() ?? { break }).close() }
     p.dirty = true
     p.time = 0.0
 }
 
-priv fn Player.obey(mut p: Player, move o: Order) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+priv fn Player.obey(mut p: Player, move o: Order) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js, Ear } {
     let answer: Option<Answer> = .None
     match move o {
         .Load { ticket, path } => {
@@ -146,16 +148,17 @@ priv fn Player.obey(mut p: Player, move o: Order) -> Option<Answer> needs { std.
             p.apply()
         }
         .Button { down } => p.down = down
-        .Bands { left, right } => {
-            // A new sound alone does not make a still scene draw.
-            if p.s.listens { for e in mut p.engine { e.audio = [left.clone(), right.clone()] } }
-            return .None
-        }
         .Quit => {}
     }
     p.dirty = true
     p.sounds.set(p.s.playing && p.s.visible && !p.s.muted && !p.engine.is_empty(), p.s.volume)
+    p.listen(p.s.listens && p.s.playing && p.s.visible && !p.engine.is_empty())
     answer
+}
+
+priv fn Player.listen(mut p: Player, on: bool) needs { pf.mac.Objc, Ear } {
+    if on && p.ears.is_empty() { if Ears.open() is .Some(e) { p.ears.push(e) } }
+    if !on { while !p.ears.is_empty() { let e = p.ears.pop() ?? { break }; e.close() } }
 }
 
 /// Hands the settings to the scene; only properties with a new value make it rebuild.
@@ -164,7 +167,7 @@ priv fn Player.apply(mut p: Player) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Me
         e.fit = p.s.fit
         e.pan = p.s.pan
         e.zoom = std.f32.max(p.s.zoom, 0.05)
-        if !p.s.listens { e.audio = [Vec.filled(64, 0.0), Vec.filled(64, 0.0)] }
+        if !p.s.listens { e.audio = [Vec.filled(BANDS, 0.0), Vec.filled(BANDS, 0.0)] }
         for (name, json) in p.s.props {
             let value = std.json.Value.parse(json) ?? { continue }
             if e.props.map.get_view(name) is .Some(old) && std.json.encode(old) == std.json.encode(value) { continue }
@@ -204,7 +207,7 @@ priv fn pointer() -> [f32; 2] needs { pf.mac.Av, pf.mac.App } {
     [((at.x - r.x) / std.f64.max(r.w, 1.0)).to_f32(), ((at.y - r.y) / std.f64.max(r.h, 1.0)).to_f32()]
 }
 
-priv fn Player.frame(mut p: Player) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+priv fn Player.frame(mut p: Player) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js, Ear } {
     // After a stall (a change of Space, a busy window server) finished frames queue up and the picture
     // would lag for good. Leaving a beat out lets the queue drain; the clock catches up after it.
     let now = std.sys.Clock.now()
@@ -223,11 +226,15 @@ priv fn Player.frame(mut p: Player) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Me
 }
 
 /// Draws the scene on every screen; false when nothing went out.
-priv fn Player.draw(mut p: Player, dt: f32, period: f32, counted: bool) -> bool needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+priv fn Player.draw(mut p: Player, dt: f32, period: f32, counted: bool) -> bool needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js, Ear } {
     p.settle()
     let at = pointer()
     let sent = false
+    // A new sound alone does not make a still scene draw.
+    let heard: Option<[Vec<f32>; 2]> = .None
+    for e in mut p.ears { heard = .Some(e.levels()) }
     for e in mut p.engine {
+        if heard is .Some(h) { e.audio = h.clone() }
         let ease = std.f32.min(dt / std.f32.max(e.delay(), 0.0001), 1.0)
         for i in 0..2 { p.parallax[i] += (at[i] - p.parallax[i]) * ease }
         let now = Input { time: p.time, dt, pointer: at, down: p.down, parallax: p.parallax }

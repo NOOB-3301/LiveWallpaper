@@ -5,7 +5,7 @@
 namespace pf.tools
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.gpu.Metal, pf.mac.App, pf.scene.script.Js, pf.service.Studio, std.tasks.PoolTasks } {
+    provide { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.gpu.Metal, pf.mac.App, pf.scene.script.Js, pf.service.Studio, pf.scene.Ear, std.tasks.PoolTasks } {
         let args = std.os.args()
         match args.get(0) ?? "" {
             "shaders" => shaders(args.view_of()[1..])
@@ -51,7 +51,7 @@ priv fn frames(args: Vec<str>) needs { std.sys.Host, pf.mac.Objc, pf.mac.Cg, pf.
     e.close()
 }
 
-priv fn play(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.gpu.Metal, pf.scene.script.Js } {
+priv fn play(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.gpu.Metal, pf.scene.script.Js, pf.scene.Ear } {
     let app = pf.mac.start_app()
     let seconds = std.num.parse_f64(args[2]) ?? 10.0
     let orders: std.sync.Channel<pf.scene.Order> = std.sync.Channel.unbounded()

@@ -30,13 +30,14 @@ pub enum Report {
     Done { ticket: u64 }
     /// The Mac plays no movies there: show this picture instead.
     Still { ticket: u64, path: str }
-    Failed { ticket: u64, why: str, scene: bool }
+    /// `film` tells that the scene itself is the trouble, not the lock screen.
+    Failed { ticket: u64, why: str, film: bool }
 }
 
 /// The thread that makes the movies. Only the newest order counts, so `wanted` going up ends whatever
 /// it is doing. It stops when the channel closes.
 pub fn work(chores: std.sync.Channel<Chore>, wanted: std.sync.Atomic<u64>, locked: std.sync.Atomic<bool>, report: (move Report) -> ())
-    needs { std.sys.Host, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio, Files } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pf.core.Where, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio, Files } {
     let done = Done.new()
     let movies = plays_movies()
     let free: u64 = 0
@@ -52,20 +53,19 @@ pub fn work(chores: std.sync.Channel<Chore>, wanted: std.sync.Atomic<u64>, locke
         }
         let ticket = c.ticket()
         if wanted.load(.Acquire) != ticket { continue }
-        let scene = c is .Scene { .. }
         let r = try { deliver(c, movies, done, wanted, locked)? }
         free = std.sys.Clock.now() + 30_000_000_000
         // Whoever overtook this order does not want to hear about it.
         if wanted.load(.Acquire) != ticket { free = 0; continue }
         match move r {
             .Ok(path) => report(if movies { .Done { ticket } } else { .Still { ticket, path } })
-            .Err(e) => report(.Failed { ticket, why: e.why, scene })
+            .Err(e) => report(.Failed { ticket, why: e.why, film: c is .Scene { item, w, h, .. } && !filmed(item, w, h) })
         }
     }
 }
 
 priv fn deliver(c: Chore, movies: bool, done: Done, wanted: std.sync.Atomic<u64>, locked: std.sync.Atomic<bool>) -> str
-    needs { std.sys.Host, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio, Files } fails { Trouble } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pf.core.Where, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, pf.scene.script.Js, Studio, Files } fails { Trouble } {
     let ticket = c.ticket()
     let video = match c {
         .Movie { path, .. } => path.clone()
@@ -105,7 +105,7 @@ pub fn restart() needs { std.sys.Process } {
 }
 
 /// Puts `file` in the place of every Aerial, unless `ticket` is no longer the one wanted.
-priv fn install(file: str, ticket: u64, wanted: std.sync.Atomic<u64>) needs { std.sys.Env, std.sys.Fs, Files } fails { Trouble } {
+priv fn install(file: str, ticket: u64, wanted: std.sync.Atomic<u64>) needs { pf.core.Where, std.sys.Fs, Files } fails { Trouble } {
     let (videos, backups) = (pf.core.aerials(), pf.core.backups())
     let r = try { std.sys.Fs.with_lock("${pf.core.support()}/aerials.lock", .Exclusive) {
         if wanted.load(.Acquire) != ticket { Option<str>.None } else { swap(file, videos, backups) }
@@ -118,7 +118,7 @@ priv fn install(file: str, ticket: u64, wanted: std.sync.Atomic<u64>) needs { st
 }
 
 /// There is no telling which Aerial the lock screen, a display or a Space plays, so all are replaced.
-priv fn swap(file: str, videos: str, backups: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, Files } {
+priv fn swap(file: str, videos: str, backups: str) -> Option<str> needs { pf.core.Where, std.sys.Fs, Files } {
     let slots = [f.name.clone() for f in std.sys.Fs.list(videos) ?? [] if !f.name.starts_with(".") && std.text.ascii_lower_str(f.name).ends_with(".mov")]
     if slots.is_empty() { return .Some("No Apple Aerial wallpaper is downloaded yet. Open System Settings → Wallpaper, pick an Aerial, wait for it to download and leave it selected, then try again.") }
     // Written down before anything moves, so a crash cannot strand Apple's originals.
@@ -149,13 +149,13 @@ priv fn copy_attribute(name: str, from: str, to: str) needs { Files } {
 
 /// Gives the Aerials back; `true` when there were any. Those that wait in `Backups` count even when
 /// no record of them is left. What fails stays on the record for the next time.
-pub fn give_back() -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn give_back() -> bool needs { pf.core.Where, std.sys.Fs } {
     let (videos, backups) = (pf.core.aerials(), pf.core.backups())
     let r = try { std.sys.Fs.with_lock("${pf.core.support()}/aerials.lock", .Exclusive) { returned(videos, backups) }? }
     r is .Ok(true)
 }
 
-priv fn returned(videos: str, backups: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+priv fn returned(videos: str, backups: str) -> bool needs { pf.core.Where, std.sys.Fs } {
     let had = !pf.core.load_record().aerial_slots.is_empty()
     let left: Vec<str> = []
     let moved = false
@@ -171,10 +171,10 @@ priv fn returned(videos: str, backups: str) -> bool needs { std.sys.Env, std.sys
 }
 
 test "the Aerials make room, keep their marks, and come back" {
-    provide { Files, std.sys.Env.Test, std.sys.SystemFs } {
-        let t = std.r#test.TempDir.with_prefix("aerials")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        std.sys.Env.Test.set("HOME", t.path())
+    provide { Files, pf.core.Me, pf.core.TestHome, std.sys.SystemFs } {
+        let home = pf.core.Where.home()
+        let _ = try { std.sys.Fs.remove_tree(home)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(home)? } }
         let (videos, backups) = (pf.core.aerials(), pf.core.backups())
         std.sys.Fs.make_dir_all(videos)?
         std.sys.Fs.make_dir_all(pf.core.support())?

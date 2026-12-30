@@ -1,0 +1,152 @@
+/// The menu bar item.
+namespace pf.service
+
+pub extern service Shell {
+    @objc("systemStatusBar") fn bar(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("statusItemWithLength:") fn status_item(bar: pf.mac.Id, w: f64) -> pf.mac.Id;
+    @objc("button") fn button(s: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setImage:") fn set_image(b: pf.mac.Id, i: Option<pf.mac.Id>);
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(class: pf.mac.Id, name: pf.mac.Id, about: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setTemplate:") fn set_template(i: pf.mac.Id, on: bool);
+    @objc("setMenu:") fn set_menu(s: pf.mac.Id, m: pf.mac.Id);
+    @objc("setAutoenablesItems:") fn set_auto(m: pf.mac.Id, on: bool);
+    @objc("addItem:") fn add(m: pf.mac.Id, i: pf.mac.Id);
+    @objc("separatorItem") fn separator(class: pf.mac.Id) -> pf.mac.Id;
+    @objc("initWithTitle:action:keyEquivalent:") fn item(o: pf.mac.Id, title: pf.mac.Id, sel: u64, key: pf.mac.Id) -> pf.mac.Id;
+    @objc("setTarget:") fn set_target(i: pf.mac.Id, t: pf.mac.Id);
+    @objc("setTag:") fn set_tag(i: pf.mac.Id, v: i64);
+    @objc("setTitle:") fn set_title(i: pf.mac.Id, t: pf.mac.Id);
+    @objc("setToolTip:") fn set_tip(i: pf.mac.Id, t: Option<pf.mac.Id>);
+    @objc("setEnabled:") fn set_enabled(i: pf.mac.Id, on: bool);
+    @objc("setHidden:") fn set_hidden(i: pf.mac.Id, on: bool);
+    @objc("setState:") fn set_state(i: pf.mac.Id, v: i64);
+
+    @objc("beginActivityWithOptions:reason:") fn begin(process: pf.mac.Id, options: u64, why: pf.mac.Id) -> pf.mac.Id;
+    @objc("endActivity:") fn end(process: pf.mac.Id, a: pf.mac.Id);
+    @objc("isLowPowerModeEnabled") fn low_power(process: pf.mac.Id) -> bool;
+    fn power() -> Option<pf.mac.Id> = "IOPSCopyPowerSourcesInfo"
+    fn power_kind(info: pf.mac.Id) -> Option<pf.mac.Id> = "IOPSGetProvidingPowerSourceType"
+    fn power_watch(f: std.ffi.CFn<fn(u64) -> ()>, context: u64) -> Option<pf.mac.Id> = "IOPSNotificationCreateRunLoopSource"
+    @c_symbol("pf_power") fn power_imp() -> std.ffi.CFn<fn(u64) -> ()>;
+    fn main_loop() -> pf.mac.Id = "CFRunLoopGetMain"
+    fn add_source(l: pf.mac.Id, source: pf.mac.Id, mode: pf.mac.Id) = "CFRunLoopAddSource"
+
+    @objc("mouseLocation") fn mouse(class: pf.mac.Id) -> pf.mac.Point;
+    @objc("windowNumberAtPoint:belowWindowWithWindowNumber:") fn window_at(class: pf.mac.Id, move p: pf.mac.Point, below: i64) -> i64;
+    fn window_info(options: u32, window: u32) -> Option<pf.mac.Id> = "CGWindowListCopyWindowInfo"
+
+    @objc("desktopImageURLForScreen:") fn picture(w: pf.mac.Id, screen: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("desktopImageOptionsForScreen:") fn picture_options(w: pf.mac.Id, screen: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setDesktopImageURL:forScreen:options:error:") fn set_picture(w: pf.mac.Id, url: pf.mac.Id, screen: pf.mac.Id, options: pf.mac.Id, error: Option<pf.mac.Id>) -> bool;
+    @objc("absoluteString") fn url_text(u: pf.mac.Id) -> pf.mac.Id;
+    @objc("URLWithString:") fn url(class: pf.mac.Id, s: pf.mac.Id) -> Option<pf.mac.Id>;
+
+    fn add_ending(c: pf.mac.Id, sel: u64, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("pf_ending") fn ending_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64) -> u64>;
+}
+
+/// The tags of the items somebody can choose.
+pub const SETTINGS: i64 = 1
+pub const TOGGLE: i64 = 2
+pub const PAUSE: i64 = 3
+pub const NEXT: i64 = 4
+pub const NEXT_LOCK: i64 = 5
+pub const MUTE: i64 = 6
+pub const QUIT: i64 = 7
+
+pub struct Menu {
+    priv status: pf.mac.Id
+    priv line: pf.mac.Id
+    priv lock_line: pf.mac.Id
+    priv trouble: pf.mac.Id
+    priv toggle: pf.mac.Id
+    priv pause: pf.mac.Id
+    priv next: pf.mac.Id
+    priv next_lock: pf.mac.Id
+    priv mute: pf.mac.Id
+}
+
+pub fn Menu.open(receiver: pf.mac.Id) -> Menu needs { pf.mac.Objc, pf.mac.App, Shell } {
+    let pool = pf.mac.Objc.pool_push()
+    let m = Menu {
+        status: pf.mac.Objc.retain(Shell.status_item(Shell.bar(pf.mac.class(c"NSStatusBar")), -2.0))
+        line: entry("", 0, "", receiver), lock_line: entry("", 0, "", receiver), trouble: entry("", 0, "", receiver)
+        toggle: entry("Start Wallpaper", TOGGLE, "", receiver), pause: entry("Pause Wallpaper", PAUSE, "", receiver)
+        // The right arrow key.
+        next: entry("Next Wallpaper", NEXT, "\u{F703}", receiver), next_lock: entry("Next Lock Screen Wallpaper", NEXT_LOCK, "", receiver)
+        mute: entry("Mute Sound", MUTE, "", receiver)
+    }
+    let quit = entry("Quit Wallpaper", QUIT, "q", receiver)
+    Shell.set_tip(quit, .Some(pf.mac.word("Stops the wallpaper, restores your original wallpapers and quits this helper.")))
+    let menu = pf.mac.Objc.make(pf.mac.class(c"NSMenu"))
+    Shell.set_auto(menu, false)
+    let items = pf.mac.class(c"NSMenuItem")
+    for i in [m.line, m.lock_line, m.trouble, Shell.separator(items), entry("Open Settings…", SETTINGS, ",", receiver), Shell.separator(items), m.toggle, m.pause, m.next, m.next_lock, m.mute, Shell.separator(items), quit] { Shell.add(menu, i) }
+    for i in [m.line, m.lock_line, m.trouble] { Shell.set_enabled(i, false) }
+    Shell.set_menu(m.status, menu)
+    pf.mac.Objc.pool_pop(pool)
+    m
+}
+
+/// The menu keeps the items.
+priv fn entry(title: str, tag: i64, key: str, receiver: pf.mac.Id) -> pf.mac.Id needs { pf.mac.Objc, pf.mac.App, Shell } {
+    let i = Shell.item(pf.mac.Objc.alloc(pf.mac.class(c"NSMenuItem")), pf.mac.word(title), pf.mac.App.selector(c"action:"), pf.mac.word(key))
+    Shell.set_target(i, receiver)
+    Shell.set_tag(i, tag)
+    i
+}
+
+/// The first `n` characters, with an ellipsis when there are more.
+pub fn shortened(t: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..t.len() {
+        // A byte that starts a character.
+        if t.byte(i) & 0xc0 != 0x80 { seen += 1; if seen > n { return "${t[0..i]}…" } }
+    }
+    t.clone()
+}
+
+test "long messages are cut between characters" { assert shortened("grün", 3) == "grü…" && shortened("grün", 4) == "grün" }
+
+/// One wallpaper for both places, both turned on: one line and one Next item do.
+pub fn together(s: pf.core.State) -> bool { s.same_for_both && s.at(.Desktop).enabled && s.at(.Lock).enabled }
+
+pub fn line(b: Boss, p: pf.core.Place) -> str {
+    let name = match b.current(p) { .Some(i) => i.name(), .None => "" }
+    if together(b.state) {
+        return if !b.running { "Stopped" } else if b.paused { "Paused · “$name”" } else { "Playing “$name” on desktop and lock screen" }
+    }
+    let what = if !b.state.at(p).enabled { "Off" } else if !b.running { "Stopped" } else if b.current(p) is .None { "Off" }
+        else if p is .Desktop && b.paused { "Paused · “$name”" } else { "Playing “$name”" }
+    "${p.label()}: $what"
+}
+
+pub fn Menu.refresh(m: Menu, b: Boss) needs { pf.mac.Objc, Shell } {
+    let pool = pf.mac.Objc.pool_push()
+    let one = together(b.state)
+    let symbol = if !b.running { "play.rectangle" } else if b.paused { "pause.rectangle.fill" } else { "play.rectangle.fill" }
+    let image = Shell.symbol(pf.mac.class(c"NSImage"), pf.mac.word(symbol), pf.mac.word("PaperFlow"))
+    if image is .Some(i) { Shell.set_template(i, true) }
+    if Shell.button(m.status) is .Some(button) { Shell.set_image(button, image) }
+    Shell.set_title(m.line, pf.mac.word(line(b, .Desktop)))
+    Shell.set_title(m.lock_line, pf.mac.word(line(b, .Lock)))
+    Shell.set_hidden(m.lock_line, one)
+    Shell.set_hidden(m.trouble, b.message is .None)
+    if b.message is .Some(t) {
+        // Items do not wrap, and some messages are whole paragraphs: the tip has all of it.
+        Shell.set_title(m.trouble, pf.mac.word("⚠ ${shortened(t, 63)}"))
+        Shell.set_tip(m.trouble, .Some(pf.mac.word(t)))
+    }
+    let ready = b.running || b.can_start()
+    Shell.set_title(m.toggle, pf.mac.word(if b.running { "Stop Wallpaper" } else { "Start Wallpaper" }))
+    Shell.set_enabled(m.toggle, ready)
+    Shell.set_tip(m.toggle, if ready { .None } else { .Some(pf.mac.word("Add a video and turn on Desktop or Lock Screen in Settings to start.")) })
+    Shell.set_title(m.pause, pf.mac.word(if b.paused { "Resume Wallpaper" } else { "Pause Wallpaper" }))
+    Shell.set_enabled(m.pause, b.running)
+    Shell.set_title(m.next, pf.mac.word(if one { "Next Wallpaper" } else { "Next Desktop Wallpaper" }))
+    Shell.set_enabled(m.next, b.can_move(.Desktop) || (one && b.can_move(.Lock)))
+    Shell.set_hidden(m.next_lock, one)
+    Shell.set_enabled(m.next_lock, b.can_move(.Lock))
+    Shell.set_state(m.mute, if b.state.muted { 1 } else { 0 })
+    pf.mac.Objc.pool_pop(pool)
+}

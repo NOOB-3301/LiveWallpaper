@@ -1,0 +1,120 @@
+/// The socket the settings app talks to, on a thread of its own that sleeps until something comes.
+/// Commands go to the main loop as they are; what goes out never makes anybody wait.
+namespace pf.service
+
+pub enum Mail {
+    Command { guest: u64, id: str, text: str }
+    /// The system or somebody at a terminal asks the program to end.
+    Terminate
+    Scene { answer: pf.scene.Answer }
+    Lock { report: Report }
+}
+
+/// Bytes for one guest, or for all.
+pub struct Letter { guest: Option<u64>, bytes: Vec<u8> }
+
+priv struct Guest { serial: u64, inbox: Vec<u8> = [], outbox: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0) }
+
+priv const LISTENER: u64 = 1
+priv const SIGNALS: u64 = 2
+/// Guests' tokens are their descriptors on top of this.
+priv const GUESTS: u64 = 16
+
+/// Runs until `letters` closes. After sending a letter, wake `poll`. `ending` can be
+/// read once the program is asked to end.
+pub fn serve(mut poll: std.sys.Poller, ending: i32, path: str, letters: std.sync.Channel<Letter>, deliver: (move Mail) -> ())
+    needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Stdio, pf.core.Me } {
+    if ending >= 0 { std.sys.Poll.register(mut poll, ending, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable)) ?? () }
+    // Whoever listened here before is gone: there is only one service at a time.
+    let _ = try { std.sys.Fs.remove(path)? }
+    let opened = try { std.sys.Unix.listen_with_mode(path, 8, 0o600)? }
+    let listener: i32 = match move opened { .Ok(l) => std.os.into_raw(move l), .Err(_) => { std.sys.Stdio.eprintln("PaperFlow: cannot listen on $path"); -1 } }
+    if listener >= 0 { std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) ?? () }
+    let guests: Map<i32, Guest> = Map.new()
+    let serial: u64 = 0
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let open = true
+    while open {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .None) ?? 0
+        for e in events {
+            if e.token.raw == LISTENER {
+                let l = std.os.from_raw(listener)
+                let come = try { std.sys.Net.accept_nonblocking(l)? }
+                let _ = std.os.into_raw(move l)
+                match move come {
+                    .Ok(g) => {
+                        // The file's mode keeps others out already; this holds even in a shared folder.
+                        let mine = match try { std.sys.Unix.peer(g)? } { .Ok(p) => p.uid() == pf.core.Me.uid(), .Err(_) => false }
+                        let fd = std.os.into_raw(move g)
+                        if !mine { close(fd); continue }
+                        serial += 1
+                        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: GUESTS + fd.to_u64() }, std.sys.Interest.of(.Readable)) ?? ()
+                        guests.insert(fd, Guest { serial })
+                    }
+                    .Err(_) => {}
+                }
+            } else if e.token.raw == SIGNALS {
+                std.sys.Poll.deregister(mut poll, ending) ?? ()
+                deliver(.Terminate)
+            } else if e.token.raw >= GUESTS && e.token.raw < GUESTS + 0x7fffffff {
+                let fd = (e.token.raw - GUESTS).to_i32()
+                let .Some(g) = guests.remove(fd) else { continue }
+                let stays = true
+                if e.readable || e.hangup || e.error { stays = read(fd, mut g, deliver) }
+                if stays { stays = write(mut poll, fd, mut g) }
+                if stays { guests.insert(fd, g) } else { std.sys.Poll.deregister(mut poll, fd) ?? (); close(fd) }
+            }
+        }
+        loop {
+            let letter = match letters.try_recv() { .Ok(l) => l, .Err(e) => { if e is .Closed { open = false }; break } }
+            for fd in [k.clone() for k in guests.keys_view()] {
+                let .Some(g) = guests.remove(fd) else { continue }
+                if letter.guest is .Some(s) && s != g.serial { guests.insert(fd, g); continue }
+                g.outbox.push_bytes(letter.bytes)
+                // Somebody who has stopped reading must not fill the memory.
+                if g.outbox.len() <= pf.core.MAX_FRAME && write(mut poll, fd, mut g) { guests.insert(fd, g) } else { std.sys.Poll.deregister(mut poll, fd) ?? (); close(fd) }
+            }
+        }
+    }
+    for fd in guests.keys_view() { close(fd.clone()) }
+    if listener >= 0 { close(listener) }
+    let _ = try { std.sys.Fs.remove(path)? }
+}
+
+priv fn close(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Takes in what has arrived; false when the guest is gone or talks nonsense.
+priv fn read(fd: i32, mut g: Guest, deliver: (move Mail) -> ()) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let r = try { std.sys.Net.recv_upto(f, mut chunk, 65536)? }
+    let _ = std.os.into_raw(move f)
+    match r { .Ok(0) => return false, .Ok(_) => {}, .Err(e) => return again(e) }
+    g.inbox.push_bytes(chunk.view_of())
+    loop {
+        match pf.core.unframe(mut g.inbox) {
+            .More => return true
+            .Broken => return false
+            .Message { id, kind, payload } => { if kind is .Command { deliver(.Command { guest: g.serial, id, text: payload }) } }
+        }
+    }
+}
+
+priv fn again(e: std.sys.IoError) -> bool { match e.kind { .WouldBlock => true, .Other(code) => code == std.os.EINTR, _ => false } }
+
+/// Sends as much as goes, and watches for room when some is left.
+priv fn write(mut poll: std.sys.Poller, fd: i32, mut g: Guest) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let open = true
+    let sent: u64 = 0
+    while sent < g.outbox.len() {
+        match try { std.sys.Net.send_from(f, g.outbox, sent)? } { .Ok(n) => sent += n, .Err(e) => { open = again(e); break } }
+    }
+    let _ = std.os.into_raw(move f)
+    g.outbox.consume(sent)
+    let want = std.sys.Interest.of(.Readable)
+    if g.outbox.len() > 0 { want = want.with(.Writable) }
+    std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: GUESTS + fd.to_u64() }, want) ?? ()
+    open
+}

@@ -6,6 +6,6 @@ Package {
     deps: [Dep { name: "lz4", source: .Blood }]
     ffi: Ffi {
         symbols: ["*"]
-        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "CoreText", "ImageIO", "JavaScriptCore", "CoreMedia", "CoreVideo", "AVFoundation", "QuartzCore", "AppKit"] }
+        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "CoreText", "ImageIO", "JavaScriptCore", "CoreMedia", "CoreVideo", "AVFoundation", "QuartzCore", "AppKit", "CoreAudio", "IOKit"] }
     }
 }

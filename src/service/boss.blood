@@ -1,0 +1,357 @@
+/// Decides what plays where. It draws nothing itself: every decision becomes an `Act` for the
+/// main loop to carry out, so all the rules can be tested without a screen.
+namespace pf.service
+
+pub enum Act {
+    /// Shows something on the desktop, or gives it back.
+    Desktop { item: Option<pf.core.Item> }
+    Lock { item: Option<pf.core.Item> }
+    Paused { on: bool }
+    /// The wallpaper as a whole starts or ends.
+    Running { on: bool }
+    /// Whether to play again at the next launch.
+    Remember { on: bool }
+    /// Sound, scene options, frame rates or power rules may be different now.
+    Settings
+}
+
+/// The desktop or the lock screen.
+pub struct Spot {
+    current: Option<str> = .None
+    /// Why the last wallpaper here did not play.
+    error: Option<str> = .None
+    /// When the playlist moves on.
+    next_at: Option<f64> = .None
+    /// Shuffle: still to come in this pass, and what went before.
+    priv bag: Vec<str> = []
+    priv before: Vec<str> = []
+}
+
+pub struct Boss {
+    state: pf.core.State
+    running: bool = false
+    paused: bool = false
+    message: Option<str> = .None
+    spots: [Spot; 2] = [Spot {}, Spot {}]
+    acts: Vec<Act> = []
+    priv failed: Vec<str> = []
+    priv dice: std.rand.Rng
+}
+
+priv const NOTHING: str = "None of your wallpapers can be played."
+
+pub fn Boss.new(state: pf.core.State, seed: u64) -> Boss { Boss { state: state.clone(), dice: std.rand.seeded(seed) } }
+
+priv fn n(p: pf.core.Place) -> u64 { if p is .Desktop { 0 } else { 1 } }
+priv fn both(p: Option<pf.core.Place>) -> Vec<pf.core.Place> { match p { .Some(x) => [x], .None => [.Desktop, .Lock] } }
+
+pub fn Boss.current(b: Boss, p: pf.core.Place) -> Option<pf.core.Item> {
+    if b.spots[n(p)].current is .Some(id) { b.state.item(id) } else { .None }
+}
+pub fn Boss.can_start(b: Boss) -> bool { b.state.can_play(.Desktop) || b.state.can_play(.Lock) }
+pub fn Boss.can_move(b: Boss, p: pf.core.Place) -> bool { b.running && b.spots[n(p)].current is .Some(_) && b.state.has_several(p) }
+
+pub fn Boss.due(b: Boss) -> Option<f64> { sooner(b.spots[0].next_at, b.spots[1].next_at) }
+
+/// Moves on the playlists whose time has come.
+pub fn Boss.tick(mut b: Boss, now: f64) needs { std.sys.Fs } {
+    for p in pf.core.PLACES { if b.spots[n(p)].next_at is .Some(t) && now >= t { b.next(.Some(p), now) } }
+}
+
+/// Begins with `id`, or with what was chosen; `place` alone when given.
+pub fn Boss.start(mut b: Boss, id: Option<str>, place: Option<pf.core.Place>, now: f64) needs { std.sys.Fs } {
+    if b.running || !b.can_start() { return }
+    b.message = .None
+    b.failed.clear()
+    b.spots = [Spot {}, Spot {}]
+    b.running = true
+    b.acts.push(.Running { on: true })
+    b.acts.push(.Remember { on: true })
+    for p in both(place) {
+        if !b.state.can_play(p) { continue }
+        let at = b.chosen(p)
+        if id is .Some(x) { at = find(b.state.items_at(p), x) ?? at }
+        b.put(p, at, now)
+    }
+    b.settle()
+}
+
+pub fn Boss.stop(mut b: Boss) { if b.running { b.halt() } }
+
+/// Jumps to `id`, starting if need be.
+pub fn Boss.play(mut b: Boss, id: str, place: Option<pf.core.Place>, now: f64) needs { std.sys.Fs } {
+    if b.state.item(id) is .None { return }
+    if !b.running { b.start(.Some(id.clone()), place, now); return }
+    // Asking for it by name is worth another try.
+    b.forgive(id)
+    for p in both(place) {
+        if !b.state.can_play(p) { continue }
+        if find(b.state.items_at(p), id) is .Some(i) { b.spots[n(p)].error = .None; b.put(p, i, now) }
+    }
+    b.settle()
+}
+
+pub fn Boss.next(mut b: Boss, place: Option<pf.core.Place>, now: f64) needs { std.sys.Fs } {
+    if !b.running { return }
+    for p in both(place) {
+        if !b.can_move(p) { continue }
+        let items = b.state.items_at(p)
+        let playing = b.spots[n(p)].current ?? ""
+        let to = (find(items, playing) ?? items.len() - 1) + 1
+        if b.state.shuffles(p) {
+            b.spots[n(p)].before.push(playing.clone())
+            if b.spots[n(p)].before.len() > 50 { let _ = b.spots[n(p)].before.remove(0) ?? "" }
+            // Everything plays once before anything plays again, and never twice in a row.
+            let bag = [x.clone() for x in b.spots[n(p)].bag if x != playing && find(items, x) is .Some(_)]
+            if bag.is_empty() { bag = [i.id.clone() for i in items if i.id != playing]; b.dice.shuffle(mut bag) }
+            to = find(items, bag.pop() ?? "") ?? 0
+            b.spots[n(p)].bag = bag
+        }
+        b.put(p, to, now)
+    }
+    b.settle()
+}
+
+pub fn Boss.previous(mut b: Boss, place: Option<pf.core.Place>, now: f64) needs { std.sys.Fs } {
+    if !b.running { return }
+    for p in both(place) {
+        if !b.can_move(p) { continue }
+        let items = b.state.items_at(p)
+        let to = (find(items, b.spots[n(p)].current ?? "") ?? 0) + items.len() - 1
+        if b.state.shuffles(p) { to = find(items, b.spots[n(p)].before.pop() ?? "") ?? to }
+        b.put(p, to, now)
+    }
+    b.settle()
+}
+
+pub fn Boss.pause(mut b: Boss, on: bool, now: f64) {
+    if !b.running || b.paused == on { return }
+    b.paused = on
+    b.acts.push(.Paused { on })
+    for p in pf.core.PLACES { b.schedule(p, now) }
+}
+
+/// Playlists that change when the Mac wakes do so now.
+pub fn Boss.woke(mut b: Boss, now: f64) needs { std.sys.Fs } {
+    if b.paused { return }
+    for p in pf.core.PLACES { if b.state.wakes(p) { b.next(.Some(p), now) } }
+}
+
+/// The wallpaper `id` could not be shown at `p`; the next one gets its turn.
+pub fn Boss.fail_at(mut b: Boss, id: str, p: pf.core.Place, why: str, now: f64) needs { std.sys.Fs } {
+    if !b.running || !(b.spots[n(p)].current is .Some(x) && x == id) { return }
+    b.failed.push(id.clone())
+    b.spots[n(p)].error = .Some(why.clone())
+    b.put(p, match find(b.state.items_at(p), id) { .Some(i) => i + 1, .None => 0 }, now)
+    b.message = .Some(why.clone())
+    b.settle()
+}
+
+/// Takes over new settings. Each place compares its own part, so a change to one never touches the
+/// other, and adding wallpapers changes nothing that plays.
+pub fn Boss.adopt(mut b: Boss, fresh: pf.core.State, now: f64) needs { std.sys.Fs } {
+    let old = b.state.clone()
+    b.state = fresh.clone()
+    b.failed = [x.clone() for x in b.failed if fresh.item(x) is .Some(_)]
+    b.acts.push(.Settings)
+    if !b.running { return }
+    if !b.can_start() { b.halt(); return }
+    for p in pf.core.PLACES {
+        if !b.state.can_play(p) { b.leave(p); continue }
+        let items = b.state.items_at(p)
+        let .Some(playing) = b.spots[n(p)].current.clone() else {
+            if !old.can_play(p) { b.put(p, b.chosen(p), now) }
+            continue
+        }
+        let (was, is_) = (old.at(p).selected, b.state.at(p).selected)
+        if find(items, playing) is .None {
+            // It was removed: go on with whatever has its place now.
+            b.put(p, std.num.min(find(old.items_at(p), playing) ?? 0, items.len()), now)
+        } else if was != is_ && is_ is .Some(id) && find(items, id) is .Some(i) {
+            b.forgive(id)
+            b.spots[n(p)].error = .None
+            b.put(p, i, now)
+        }
+        if old.rotates(p) != b.state.rotates(p) || old.at(p).interval() != b.state.at(p).interval() { b.schedule(p, now) }
+    }
+    b.settle()
+}
+
+pub fn Boss.status(b: Boss, busy: bool) -> pf.core.Status {
+    pf.core.Status {
+        playback: if !b.running { .Stopped } else if b.paused { .Paused } else { .Playing }
+        slots: [pf.core.Slot { target: p, item: b.spots[n(p)].current.clone(), error: b.spots[n(p)].error.clone() } for p in pf.core.PLACES]
+        state_revision: b.state.revision
+        muted: b.state.muted
+        message: b.message.clone()
+        lock_busy: .Some(busy)
+    }
+}
+
+priv fn find(items: Vec<pf.core.Item>, id: str) -> Option<u64> { for i in 0..items.len() { if items[i].id == id { return .Some(i) } }; .None }
+priv fn Boss.forgive(mut b: Boss, id: str) { b.failed = [x.clone() for x in b.failed if x != id] }
+priv fn Boss.chosen(b: Boss, p: pf.core.Place) -> u64 { if b.state.at(p).selected is .Some(id) { find(b.state.items_at(p), id) ?? 0 } else { 0 } }
+
+/// Shows the first item that can be played at or after `from`, going round.
+priv fn Boss.put(mut b: Boss, p: pf.core.Place, from: u64, now: f64) needs { std.sys.Fs } {
+    let items = b.state.items_at(p)
+    for k in 0..items.len() {
+        let item = items[(from + k) % items.len()].clone()
+        if (b.failed.any { x => x == item.id }) { continue }
+        if !(std.sys.Fs.exists(item.path) ?? false) { b.failed.push(item.id); continue }
+        b.message = .None
+        // Making a lock screen movie is work, so what is there already stays.
+        if !(b.spots[n(p)].current is .Some(x) && x == item.id) {
+            b.spots[n(p)].current = .Some(item.id.clone())
+            b.acts.push(if p is .Desktop { .Desktop { item: .Some(item) } } else { .Lock { item: .Some(item) } })
+        }
+        b.schedule(p, now)
+        return
+    }
+    b.leave(p)
+    b.message = .Some(NOTHING)
+}
+
+priv fn Boss.schedule(mut b: Boss, p: pf.core.Place, now: f64) {
+    let on = b.running && !b.paused && b.spots[n(p)].current is .Some(_) && b.state.rotates(p)
+    b.spots[n(p)].next_at = if on { .Some(now + b.state.at(p).interval()) } else { .None }
+}
+
+priv fn Boss.leave(mut b: Boss, p: pf.core.Place) {
+    b.spots[n(p)].next_at = .None
+    if b.spots[n(p)].current is .None { return }
+    b.spots[n(p)].current = .None
+    b.acts.push(if p is .Desktop { .Desktop { item: .None } } else { .Lock { item: .None } })
+}
+
+/// A run in which nothing is left to play ends, and says why.
+priv fn Boss.settle(mut b: Boss) {
+    if !b.running || b.spots[0].current is .Some(_) || b.spots[1].current is .Some(_) { return }
+    let why = b.message.clone() ?? NOTHING
+    b.halt()
+    b.message = .Some(why)
+}
+
+priv fn Boss.halt(mut b: Boss) {
+    for p in pf.core.PLACES { b.leave(p); b.spots[n(p)].bag.clear(); b.spots[n(p)].before.clear() }
+    b.running = false
+    b.paused = false
+    b.message = .None
+    b.acts.push(.Running { on: false })
+    b.acts.push(.Remember { on: false })
+}
+
+/// What happened since the last call, in words; for the tests.
+priv fn Boss.log(mut b: Boss) -> str {
+    let out = ""
+    for a in b.acts {
+        let w = match a {
+            .Desktop { item } => "D${if item is .Some(i) { i.id.clone() } else { "-" }} "
+            .Lock { item } => "L${if item is .Some(i) { i.id.clone() } else { "-" }} "
+            .Paused { on } => if on { "pause " } else { "resume " }
+            .Running { on } => if on { "on " } else { "off " }
+            _ => ""
+        }
+        out = "$out$w"
+    }
+    b.acts.clear()
+    out
+}
+
+priv fn library() -> pf.core.State needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = pf.core.State {}
+    for id in ["A", "B", "C"] { std.sys.Fs.write("/$id", [1])?; s.items.push(pf.core.Item { id: id.clone(), path: "/$id" }) }
+    s.save_playlist(pf.core.Playlist { id: "P", name: "p", items: ["A", "B", "C"], rules: pf.core.Rules { interval_value: 1 } })
+    s
+}
+
+test "playing, moving on and stopping" {
+    provide { std.sys.MemFs } {
+        let s = library()?
+        s.assign("B", [.Desktop, .Lock])
+        let b = Boss.new(s, 1)
+        b.start(.None, .None, 0.0)
+        assert b.log() == "on DB LB " && b.due() is .None
+        // The whole library never moves on by itself, but can be told to.
+        b.next(.Some(.Desktop), 0.0)
+        assert b.log() == "DC "
+        b.next(.None, 0.0)
+        assert b.log() == "DA LC "
+        b.previous(.Some(.Desktop), 0.0)
+        assert b.log() == "DC "
+        b.pause(true, 0.0)
+        b.stop()
+        assert b.log() == "pause D- L- off " && b.status(false).playback is .Stopped
+    }
+}
+
+test "playlists keep time" {
+    provide { std.sys.MemFs } {
+        let s = library()?
+        s.apply_playlist(.Some("P"), [.Desktop])
+        let b = Boss.new(s, 1)
+        b.start(.None, .Some(.Desktop), 100.0)
+        assert b.log() == "on DA " && b.due() == .Some(160.0)
+        b.tick(159.0)
+        assert b.log() == ""
+        b.tick(160.0)
+        assert b.log() == "DB " && b.due() == .Some(220.0)
+        b.pause(true, 170.0)
+        assert b.due() is .None
+    }
+}
+
+test "shuffle plays everything before it repeats, and goes back" {
+    provide { std.sys.MemFs } {
+        let s = library()?
+        for p in mut s.playlists { p.rules.shuffle = true }
+        s.apply_playlist(.Some("P"), [.Desktop])
+        let b = Boss.new(s, 7)
+        b.start(.None, .Some(.Desktop), 0.0)
+        b.next(.None, 0.0)
+        let second = b.spots[0].current.clone() ?? ""
+        b.next(.None, 0.0)
+        let third = b.spots[0].current.clone() ?? ""
+        assert second != "A" && third != "A" && second != third
+        b.previous(.None, 0.0)
+        assert b.spots[0].current == .Some(second)
+    }
+}
+
+test "what cannot be played is passed over, with the reason" {
+    provide { std.sys.MemFs } {
+        let s = library()?
+        s.assign("A", [.Desktop])
+        std.sys.Fs.remove("/B")?
+        let b = Boss.new(s, 1)
+        b.start(.None, .Some(.Desktop), 0.0)
+        let _ = b.log()
+        b.fail_at("A", .Desktop, "broken", 0.0)
+        assert b.log() == "DC " && b.message == .Some("broken")
+        // The last one goes: the run ends and still says why.
+        b.fail_at("C", .Desktop, "broken too", 0.0)
+        assert b.log() == "D- off " && b.message == .Some("broken too") && !b.running
+    }
+}
+
+test "new settings touch only what they change" {
+    provide { std.sys.MemFs } {
+        let s = library()?
+        s.assign("A", [.Desktop, .Lock])
+        let b = Boss.new(s, 1)
+        b.start(.None, .None, 0.0)
+        let _ = b.log()
+        s.assign("B", [.Lock])
+        b.adopt(s, 0.0)
+        assert b.log() == "LB "
+        s.lock.enabled = false
+        b.adopt(s, 0.0)
+        assert b.log() == "L- "
+        s.remove(["A"])
+        b.adopt(s, 0.0)
+        assert b.log() == "DB "
+        s.desktop.enabled = false
+        b.adopt(s, 0.0)
+        assert b.log() == "D- off "
+    }
+}

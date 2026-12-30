@@ -1,0 +1,206 @@
+/// A movie on the desktop. The system plays it and puts the frames on screen by itself; what is left
+/// to do is to stop it whenever nobody can see it, and to bring it back.
+namespace pf.service
+
+pub extern service Tv {
+    @objc("setMuted:") fn set_muted(p: pf.mac.Id, on: bool);
+    @objc("setPreventsDisplaySleepDuringVideoPlayback:") fn set_keeps_awake(p: pf.mac.Id, on: bool);
+    @objc("setAllowsExternalPlayback:") fn set_external(p: pf.mac.Id, on: bool);
+    @objc("playerItemWithURL:") fn item(class: pf.mac.Id, url: pf.mac.Id) -> pf.mac.Id;
+    @objc("playerLooperWithPlayer:templateItem:") fn looper(class: pf.mac.Id, p: pf.mac.Id, item: pf.mac.Id) -> pf.mac.Id;
+    @objc("disableLooping") fn unloop(l: pf.mac.Id);
+    @objc("play") fn play(p: pf.mac.Id);
+    @objc("pause") fn pause(p: pf.mac.Id);
+    @objc("removeAllItems") fn empty(p: pf.mac.Id);
+    @objc("currentItem") fn current(p: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("currentTime") fn time(p: pf.mac.Id) -> pf.mac.Time;
+    @objc("seekToTime:") fn seek(p: pf.mac.Id, move t: pf.mac.Time);
+    @objc("status") fn status(o: pf.mac.Id) -> i64;
+    @objc("tracks") fn tracks(item: pf.mac.Id) -> pf.mac.Id;
+    @objc("assetTrack") fn asset_track(t: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("mediaType") fn kind(t: pf.mac.Id) -> pf.mac.Id;
+    @objc("setEnabled:") fn set_enabled(t: pf.mac.Id, on: bool);
+    @objc("setPlayer:") fn set_player(layer: pf.mac.Id, p: Option<pf.mac.Id>);
+    @objc("setVideoGravity:") fn set_gravity(layer: pf.mac.Id, g: pf.mac.Id);
+}
+
+@derive(Copy)
+priv struct Playing { queue: pf.mac.Id, looper: pf.mac.Id }
+
+/// Seconds a covered desktop keeps its decoder, the largest piece of memory there is.
+priv const PATIENCE: f64 = 10.0
+
+pub struct Video {
+    /// The movie on the desktop, "" for none.
+    path: str = ""
+    muted: bool = true
+    priv receiver: pf.mac.Id
+    priv desk: pf.mac.Desktop = pf.mac.Desktop.none()
+    priv on: Option<Playing> = .None
+    /// Where the player was that made room.
+    priv resume: Option<pf.mac.Time> = .None
+    priv paused: bool = false
+    priv covered: bool = false
+    priv asleep: bool = false
+    priv locked: bool = false
+    /// Clock times at which something is due.
+    priv release_at: Option<f64> = .None
+    priv rebuild_at: Option<f64> = .None
+}
+
+pub fn Video.new(receiver: pf.mac.Id) -> Video { Video { receiver } }
+
+pub fn Video.show(mut v: Video, path: str) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    if v.path == path { return }
+    v.path = path.clone()
+    v.resume = .None
+    if v.desk.panes.is_empty() { v.windows() }
+    // A covered desktop starts it when it is uncovered.
+    if !v.covered || v.on is .Some(_) { v.start() }
+}
+
+pub fn Video.hide(mut v: Video) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    v.drop_player()
+    v.desk.close()
+    v.path = ""
+    v.resume = .None
+    v.release_at = .None
+    v.rebuild_at = .None
+    v.paused = false
+    v.covered = false
+    v.asleep = false
+}
+
+pub fn Video.pause(mut v: Video, on: bool) needs { Tv } { v.paused = on; v.apply() }
+
+pub fn Video.mute(mut v: Video, on: bool) needs { pf.mac.Objc, Tv } {
+    v.muted = on
+    if v.on is .Some(p) { Tv.set_muted(p.queue, on) }
+    v.sync_tracks()
+}
+
+/// The lock screen covers everything: no pictures, no sound.
+pub fn Video.lock(mut v: Video, on: bool, now: f64) needs { Tv } {
+    // After unlocking the system does not reliably say that the desktop is visible again, and a
+    // player can stay black. Everything is made anew once the screen has settled.
+    if v.locked && !on && !v.path.is_empty() { v.rebuild_at = .Some(now + 0.3) }
+    if on { v.rebuild_at = .None }
+    v.locked = on
+    v.apply()
+}
+
+pub fn Video.sleep(mut v: Video) needs { Tv } { v.rebuild_at = .None; v.asleep = true; v.apply() }
+/// The Mac and its displays wake in several steps; the last one counts.
+pub fn Video.wake(mut v: Video, now: f64) { if !v.path.is_empty() { v.rebuild_at = .Some(now + 1.0) } }
+pub fn Video.screens_changed(mut v: Video) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    if v.path.is_empty() { return }
+    v.windows()
+    if v.on is .None && !v.asleep { v.start() }
+}
+
+/// Other windows moved over the desktop or away from it.
+pub fn Video.look(mut v: Video, now: f64) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    if v.path.is_empty() { return }
+    v.covered = v.desk.covered()
+    if v.covered { if v.release_at is .None && v.on is .Some(_) { v.release_at = .Some(now + PATIENCE) } }
+    else { v.release_at = .None; if v.on is .None && !v.asleep { v.start() } }
+    v.apply()
+}
+
+/// When `tick` has something to do.
+pub fn Video.due(v: Video) -> Option<f64> { sooner(v.release_at, v.rebuild_at) }
+
+pub fn sooner(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a is .Some(x) { if b is .Some(y) { .Some(std.f64.min(x, y)) } else { a } } else { b }
+}
+
+pub fn Video.tick(mut v: Video, now: f64) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    if v.release_at is .Some(t) && now >= t {
+        v.release_at = .None
+        v.keep_place()
+        v.attach(.None)
+        v.drop_player()
+    }
+    if v.rebuild_at is .Some(t) && now >= t {
+        v.rebuild_at = .None
+        v.asleep = false
+        // Unlocking orders another one.
+        if v.locked { return }
+        v.keep_place()
+        v.windows()
+        v.start()
+    }
+}
+
+priv fn Video.keep_place(mut v: Video) needs { Tv } { if v.on is .Some(p) { v.resume = .Some(Tv.time(p.queue)) } }
+
+/// Something about the player changed; gives `true` when the movie cannot be played.
+pub fn Video.changed(mut v: Video) -> bool needs { pf.mac.Objc, Tv } {
+    let .Some(p) = v.on else { return false }
+    let bad = Tv.status(p.looper) == 2 || (Tv.current(p.queue) is .Some(i) && Tv.status(i) == 2)
+    if !bad { v.sync_tracks() }
+    bad
+}
+
+priv fn Video.windows(mut v: Video) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    if v.desk.panes.is_empty() { v.desk = pf.mac.Desktop.open(c"AVPlayerLayer") } else { v.attach(.None); v.desk.rebuild() }
+    v.covered = false
+    pf.mac.pooled() { for p in v.desk.panes { Tv.set_gravity(p.layer, pf.mac.word("AVLayerVideoGravityResizeAspectFill")) } }
+    v.attach(match v.on { .Some(p) => .Some(p.queue), .None => .None })
+}
+
+priv fn Video.attach(v: Video, queue: Option<pf.mac.Id>) needs { Tv } { for p in v.desk.panes { Tv.set_player(p.layer, queue) } }
+
+priv fn Video.start(mut v: Video) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    let pool = pf.mac.Objc.pool_push()
+    let queue = pf.mac.Objc.make(pf.mac.class(c"AVQueuePlayer"))
+    Tv.set_muted(queue, v.muted)
+    Tv.set_keeps_awake(queue, false)
+    Tv.set_external(queue, false)
+    let item = Tv.item(pf.mac.class(c"AVPlayerItem"), pf.mac.Objc.file_url(pf.mac.class(c"NSURL"), pf.mac.word(v.path)))
+    let looper = pf.mac.Objc.retain(Tv.looper(pf.mac.class(c"AVPlayerLooper"), queue, item))
+    if v.resume is .Some(t) { Tv.seek(queue, t) }
+    v.resume = .None
+    // The old one goes only when the new one has taken its place.
+    v.attach(.Some(queue))
+    v.drop_player()
+    v.on = .Some(Playing { queue, looper })
+    pf.mac.App.watch(queue, v.receiver, pf.mac.word("currentItem.status"), 0, 1)
+    pf.mac.App.watch(looper, v.receiver, pf.mac.word("status"), 0, 1)
+    v.release_at = .None
+    v.apply()
+    pf.mac.Objc.pool_pop(pool)
+}
+
+priv fn Video.drop_player(mut v: Video) needs { pf.mac.Objc, pf.mac.App, Tv } {
+    let .Some(p) = v.on else { return }
+    pf.mac.pooled() {
+        pf.mac.App.unwatch(p.queue, v.receiver, pf.mac.word("currentItem.status"))
+        pf.mac.App.unwatch(p.looper, v.receiver, pf.mac.word("status"))
+        Tv.unloop(p.looper)
+        Tv.pause(p.queue)
+        Tv.empty(p.queue)
+    }
+    pf.mac.Objc.release(p.looper)
+    pf.mac.Objc.release(p.queue)
+    v.on = .None
+}
+
+priv fn Video.apply(v: Video) needs { Tv } {
+    let .Some(p) = v.on else { return }
+    if v.paused || v.asleep || v.locked || v.covered { Tv.pause(p.queue) } else { Tv.play(p.queue) }
+}
+
+/// A muted movie does not even decode its sound.
+priv fn Video.sync_tracks(v: Video) needs { pf.mac.Objc, Tv } {
+    let .Some(p) = v.on else { return }
+    let pool = pf.mac.Objc.pool_push()
+    if Tv.current(p.queue) is .Some(item) && Tv.status(item) == 1 {
+        let all = Tv.tracks(item)
+        for i in 0..pf.mac.Objc.count(all) {
+            let t = pf.mac.Objc.item(all, i)
+            if Tv.asset_track(t) is .Some(a) && pf.mac.text(Tv.kind(a)) == "soun" { Tv.set_enabled(t, !v.muted) }
+        }
+    }
+    pf.mac.Objc.pool_pop(pool)
+}
