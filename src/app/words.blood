@@ -1,0 +1,48 @@
+/// What goes wrong with Steam, in words for the person at the Mac.
+namespace pf.app
+
+@derive(Eq)
+pub enum Oops {
+    BadLink, Network { why: str }, Slow, NotFound, Gone { why: str }, OtherGame, CannotPlay { kind: Kind }, Format { ext: str }, Codec
+    NoTool, NoRosetta, NoName, SignIn, NotOwned, Tool { why: str }, TimedOut, Empty, Import { why: str }, BadKey, Cancelled
+}
+
+pub fn Oops.title(o: Oops) -> str {
+    match o {
+        .BadLink => "That isn’t a Workshop link", .Network { .. } => "Couldn’t reach Steam", .Slow => "Steam asked us to slow down"
+        .NotFound => "Item not found", .Gone { .. } => "This item isn’t available", .OtherGame => "Not a Wallpaper Engine item"
+        .CannotPlay { .. } => "Not a supported wallpaper", .Format { .. } => "Video format not supported", .Codec => "This video can’t be played"
+        .NoTool => "SteamCMD isn’t installed", .NoRosetta => "Rosetta is needed", .NoName => "Enter your Steam username"
+        .SignIn => "Steam login needed", .NotOwned => "Steam refused the download", .Tool { .. } => "Download failed", .TimedOut => "Steam took too long"
+        .Empty => "The download finished without a wallpaper", .Import { .. } => "Couldn’t add the wallpaper", .BadKey => "Steam rejected the API key", .Cancelled => "Cancelled"
+    }
+}
+
+pub fn Oops.message(o: Oops) -> str {
+    match o {
+        .BadLink => "Paste a link from steamcommunity.com (…/filedetails/?id=1234567890) or just the item number."
+        .Network { why } => "Check your internet connection and try again. ($why)"
+        .Slow => "Wait a minute and try again."
+        .NotFound => "Steam has no public item with that number. It may have been removed or be private."
+        .Gone { why } => if why.is_empty() { "The creator or Steam has hidden or removed it." } else { "It was removed: $why" }
+        .OtherGame => "This item belongs to a different game’s Workshop. Only Wallpaper Engine wallpapers work here."
+        .CannotPlay { kind } => match kind {
+            .Web => "Web wallpapers need a browser-based renderer. Only video and scene wallpapers can play here."
+            .Application => "Application wallpapers are programs, not videos. Only video and scene wallpapers can play here."
+            _ => "Only video and scene wallpapers can play here."
+        }
+        .Format { ext } => "This wallpaper’s video is a .$ext file. PaperFlow plays MP4, MOV and M4V and doesn’t convert other formats."
+        .Codec => "macOS can’t decode this video (probably VP9 or AV1). Choose a wallpaper with an H.264 or HEVC video."
+        .NoTool => "Open Steam Setup and choose Install Steam tools. PaperFlow downloads Valve’s tool for you."
+        .NoRosetta => "SteamCMD is an Intel program. Open Steam Setup to install Rosetta once."
+        .NoName => "Open Steam Setup and sign in with the Steam account that owns Wallpaper Engine."
+        .SignIn => "Open Steam Setup and sign in, so Steam’s tool can download with your account."
+        .NotOwned => "The most common reason is that this Steam account doesn’t own Wallpaper Engine, which is a paid app. Sign in with the account that does."
+        .Tool { why } => if why.is_empty() { "SteamCMD reported an error. Try again in a moment." } else { "SteamCMD said: $why" }
+        .TimedOut => "SteamCMD stopped responding. Try again; the first run after installing can take a few minutes."
+        .Empty => "SteamCMD reported success but no wallpaper file was found. Try downloading again."
+        .Import { why } => "The file was downloaded but couldn’t be saved to your library. ($why)"
+        .BadKey => "Check the key in Steam Setup, or remove it and paste a Workshop link instead."
+        .Cancelled => "The download was cancelled."
+    }
+}

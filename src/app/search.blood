@@ -1,0 +1,304 @@
+/// What can be asked of the Steam Workshop, and what its answers mean. No windows, no network.
+namespace pf.app
+
+pub const STEAM_APP: str = "431960"
+
+@std.Json(rename_all: "camelCase")
+@derive(Copy, Eq, std.Json)
+pub enum Sort { Relevance, Trending, Popular, Newest, Updated, TopRated }
+/// Relevance only exists while there is text to match.
+pub const SORTS: [Sort; 6] = [.Relevance, .Trending, .Popular, .Newest, .Updated, .TopRated]
+pub fn Sort.label(s: Sort) -> str {
+    match s { .Relevance => "Relevance", .Trending => "Trending", .Popular => "Most Subscribed", .Newest => "Newest", .Updated => "Recently Updated", .TopRated => "Top Rated" }
+}
+/// Steam's EPublishedFileQueryType.
+priv fn Sort.code(s: Sort) -> u64 { match s { .Relevance => 12, .Trending => 3, .Popular => 9, .Newest => 1, .Updated => 21, .TopRated => 0 } }
+
+/// Days that "Trending" looks back.
+pub const PERIODS: [u64; 5] = [1, 7, 30, 90, 180]
+pub fn period_label(days: u64) -> str { match days { 1 => "Today", 7 => "This week", 30 => "This month", 90 => "3 months", _ => "6 months" } }
+
+pub const GENRES: [str; 24] = ["Abstract", "Animal", "Anime", "Cartoon", "CGI", "Cyberpunk", "Fantasy", "Game", "Girls", "Guys", "Landscape", "Medieval", "Memes", "MMD", "Music", "Nature", "Pixel art", "Relaxing", "Retro", "Sci-Fi", "Sports", "Technology", "Television", "Vehicle"]
+pub const FEATURES: [str; 6] = ["Approved", "Audio responsive", "3D", "Customizable", "HDR", "Media Integration"]
+pub const RESOLUTIONS: [str; 25] = [
+    "Standard Definition", "1280 x 720", "1366 x 768", "1920 x 1080", "2560 x 1440", "3840 x 2160"
+    "Ultrawide Standard Definition", "Ultrawide 2560 x 1080", "Ultrawide 3440 x 1440"
+    "Dual Standard Definition", "Dual 3840 x 1080", "Dual 5120 x 1440", "Dual 7680 x 2160"
+    "Triple Standard Definition", "Triple 4096 x 768", "Triple 5760 x 1080", "Triple 7680 x 1440", "Triple 11520 x 2160"
+    "Portrait Standard Definition", "Portrait 720 x 1280", "Portrait 1080 x 1920", "Portrait 1440 x 2560", "Portrait 2160 x 3840"
+    "Other resolution", "Dynamic resolution"
+]
+
+@std.Json(rename_all: "camelCase")
+@derive(Copy, Eq, std.Json)
+pub enum Only { All, Video, Scene }
+@std.Json(rename_all: "camelCase")
+@derive(Copy, Eq, std.Json)
+pub enum Rating { Everyone, Questionable, Mature }
+pub fn Rating.label(r: Rating) -> str { match r { .Everyone => "Everyone", .Questionable => "Up to Questionable", .Mature => "Everything" } }
+
+/// Every filter is a Steam tag, so Steam applies them, and all must match.
+@std.Json(rename_all: "camelCase")
+@derive(Eq, std.Json)
+pub struct Filters {
+    kind: Only = .All
+    playable_only: bool = false
+    genres: Vec<str> = []
+    features: Vec<str> = []
+    @std.Json(omit_empty: true) resolution: Option<str> = .None
+    rating: Rating = .Everyone
+}
+
+pub fn Filters.required(f: Filters) -> Vec<str> {
+    let all: Vec<str> = []
+    match f.kind { .All => {}, .Video => all.push("Video"), .Scene => all.push("Scene") }
+    for g in f.genres { all.push(g.clone()) }
+    for g in f.features { all.push(g.clone()) }
+    if f.resolution is .Some(r) { all.push(r.clone()) }
+    all
+}
+
+pub fn Filters.excluded(f: Filters) -> Vec<str> {
+    let all: Vec<str> = match f.rating { .Everyone => ["Questionable", "Mature"], .Questionable => ["Mature"], .Mature => [] }
+    if f.playable_only { for t in ["Web", "Application", "Preset", "Asset"] { all.push(t.clone()) } }
+    all
+}
+
+/// Adds or takes away a genre or a feature.
+pub fn flip(mut list: Vec<str>, name: str) {
+    for i in 0..list.len() { if list[i] == name { let _ = list.remove(i) ?? ""; return } }
+    list.push(name.clone())
+}
+
+pub fn same(a: str, b: str) -> bool { a.lower() == b.lower() }
+
+priv fn known(tag: str, names: [str]) -> Option<str> { for n in names { if same(n, tag) { return .Some(n.clone()) } }; .None }
+
+/// Narrows by a tag that was clicked; false when Steam does not filter on it.
+pub fn Filters.apply(mut f: Filters, tag: str) -> bool {
+    if same(tag, "Video") { f.kind = .Video; return true }
+    if same(tag, "Scene") { f.kind = .Scene; return true }
+    if known(tag, GENRES) is .Some(g) { if !f.genres.contains(g) { f.genres.push(g.clone()) }; return true }
+    if known(tag, FEATURES) is .Some(g) { if !f.features.contains(g) { f.features.push(g.clone()) }; return true }
+    if known(tag, RESOLUTIONS) is .Some(r) { f.resolution = .Some(r.clone()); return true }
+    if same(tag, "Everyone") { f.rating = .Everyone; return true }
+    if same(tag, "Questionable") { f.rating = .Questionable; return true }
+    if same(tag, "Mature") { f.rating = .Mature; return true }
+    false
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(Eq, std.Json)
+pub struct Query { text: str = "", sort: Sort = .Trending, period: u64 = 7, filters: Filters = Filters {} }
+
+/// The request for one page, without the key: the caller adds that last, so that it is in nothing that
+/// might be written down.
+pub fn Query.pairs(q: Query, cursor: str) -> Vec<(str, str)> {
+    let text = q.text.trim()
+    let sort: Sort = if text.is_empty() && q.sort == .Relevance { .Trending } else { q.sort }
+    let p: Vec<(str, str)> = [("appid", STEAM_APP.clone()), ("creator_appid", STEAM_APP.clone()), ("query_type", "${sort.code()}")]
+    if sort == .Trending { p.push(("days", "${q.period}")) }
+    if !text.is_empty() { p.push(("search_text", text.clone())) }
+    p.push(("cursor", cursor.clone()))
+    p.push(("numperpage", "24"))
+    let need = q.filters.required()
+    for i in 0..need.len() { p.push(("requiredtags[$i]", need[i].clone())) }
+    if need.len() > 1 { p.push(("match_all_tags", "true")) }
+    let not = q.filters.excluded()
+    for i in 0..not.len() { p.push(("excludedtags[$i]", not[i].clone())) }
+    p.push(("return_tags", "true"))
+    p.push(("return_short_description", "true"))
+    p
+}
+
+/// Percent encoding of everything but letters, digits and `-._~`.
+pub fn encode(text: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        if plain { out = "$out${text_of([b])}" } else { let (h, l) = ((b / 16).to_u64(), (b % 16).to_u64()); out = "$out%${hex[h..h + 1]}${hex[l..l + 1]}" }
+    }
+    out
+}
+
+pub fn form(pairs: [(str, str)]) -> str {
+    let parts: Vec<str> = ["${encode(k)}=${encode(v)}" for (k, v) in pairs]
+    std.text.join(parts, "&")
+}
+
+pub fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn digits(t: str) -> bool { for b in std.bytes.of_str(t) { if b < 48 || b > 57 { return false } }; !t.is_empty() }
+/// Item numbers become folder names, so nothing else may pass.
+pub fn is_item(t: str) -> bool { digits(t) && t.len() >= 6 && t.len() <= 20 }
+
+/// The item number in a pasted link, or the number itself.
+pub fn item_id(pasted: str) -> Option<str> {
+    let t = pasted.trim()
+    if is_item(t) { return .Some(t.clone()) }
+    let low = t.lower()
+    let steam = "steam://url/communityfilepage/"
+    if low.starts_with(steam) { return leading(low[steam.len()..low.len()]) }
+    let rest = low
+    for scheme in ["https://", "http://"] { if rest.starts_with(scheme) { rest = rest[scheme.len()..rest.len()].clone() } }
+    if rest.starts_with("www.") { rest = rest[4..rest.len()].clone() }
+    if !rest.starts_with("steamcommunity.com/") || !rest.contains("filedetails") { return .None }
+    for mark in ["?id=", "&id="] { if (try { rest.find(mark)? }) is .Ok(i) { return leading(rest[i + 4..rest.len()]) } }
+    .None
+}
+
+priv fn leading(t: str) -> Option<str> {
+    let n: u64 = 0
+    for b in std.bytes.of_str(t) { if b < 48 || b > 57 { break }; n += 1 }
+    if is_item(t[0..n]) { .Some(t[0..n].clone()) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Video, Scene, Web, Application, Unknown }
+
+/// One Workshop item as Steam describes it.
+@derive(Eq)
+pub struct Find {
+    id: str
+    title: str
+    summary: str = ""
+    preview: str = ""
+    size: u64 = 0
+    tags: Vec<str> = []
+    creator: str = ""
+    updated: i64 = 0
+    subscribers: u64 = 0
+}
+
+pub fn Find.kind(f: Find) -> Kind {
+    for t in f.tags { match t.lower() { "video" => return .Video, "scene" => return .Scene, "web" => return .Web, "application" => return .Application, _ => {} } }
+    .Unknown
+}
+pub fn Find.playable(f: Find) -> bool { let k = f.kind(); k == .Video || k == .Scene }
+
+/// Steam mixes strings, numbers and booleans.
+priv fn loose(v: std.json.Value, key: str) -> i64 {
+    match pf.scene.json.at(v, key) { .Str { value: s } => s.parse_i64() ?? 0, .Bool { value: b } => if b { 1 } else { 0 }, _ => pf.scene.json.int(v, key, 0) }
+}
+priv fn loose_text(v: std.json.Value, key: str) -> str {
+    match pf.scene.json.at(v, key) { .Str { value: s } => s.clone(), .Null => "", _ => "${pf.scene.json.int(v, key, 0)}" }
+}
+
+/// The item, or why Steam will not serve it.
+pub fn read_item(v: std.json.Value) -> Result<Find, Oops> {
+    let id = loose_text(v, "publishedfileid")
+    if !is_item(id) { return .Err(.NotFound) }
+    let code = if pf.scene.json.has(v, "result") { loose(v, "result") } else { 1 }
+    if code == 9 { return .Err(.NotFound) }
+    if code != 1 && code != 15 { return .Err(.Network { why: "Steam answered with code $code" }) }
+    let see = loose(v, "visibility")
+    if code == 15 || loose(v, "banned") != 0 || see == 1 || see == 2 { return .Err(.Gone { why: loose_text(v, "ban_reason") }) }
+    let app = std.num.max(loose(v, "consumer_app_id"), loose(v, "consumer_appid"))
+    if app != 0 && "$app" != STEAM_APP { return .Err(.OtherGame) }
+    let tags: Vec<str> = []
+    for t in pf.scene.list(v, "tags") { let n = pf.scene.json.text(t, "tag", ""); if !n.is_empty() { tags.push(n) } }
+    let summary = ""
+    for key in ["short_description", "file_description", "description"] { if summary.is_empty() { summary = plain(loose_text(v, key)) } }
+    let title = loose_text(v, "title")
+    .Ok(Find {
+        title: if title.is_empty() { "Workshop item $id" } else { title }
+        id, summary, tags
+        preview: loose_text(v, "preview_url"), creator: loose_text(v, "creator")
+        size: std.num.max(loose(v, "file_size"), 0).to_u64(), updated: loose(v, "time_updated"), subscribers: std.num.max(loose(v, "subscriptions"), 0).to_u64()
+    })
+}
+
+priv const INLINE: str = "|b|/b|i|/i|u|/u|s|/s|/url|spoiler|/spoiler|"
+
+/// A description without its BBCode and with single spaces.
+pub fn plain(t: str) -> str {
+    let bytes = std.bytes.of_str(t)
+    let low = std.bytes.of_str(t.lower())
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 91 { out.push(bytes[i]); i += 1; continue }
+        let end = i
+        while end < bytes.len() && bytes[end] != 93 { end += 1 }
+        if end == bytes.len() { out.push_bytes(bytes[i..end]); break }
+        let name = text_of(low[i + 1..end])
+        // Pictures and films are links between their marks.
+        let close = if name.starts_with("img") { "[/img]" } else if name.starts_with("previewyoutube") { "[/previewyoutube]" } else { "" }
+        i = end + 1
+        if !close.is_empty() { if (try { text_of(low[i..low.len()]).find(close)? }) is .Ok(n) { i += n + close.len() } }
+        // Marks inside a line leave no gap; the others end a word.
+        if name == "*" { out.push_bytes(std.bytes.of_str(" • ")) } else if !INLINE.contains("|$name|") && !name.starts_with("url") { out.push(32) }
+    }
+    let words: Vec<str> = text_of(out).split_whitespace()
+    std.text.join(words, " ")
+}
+
+pub struct Page { items: Vec<Find>, next: str, count: u64, total: Option<u64> }
+
+pub fn read_page(text: str) -> Option<Page> {
+    let .Ok(root) = try { std.json.decode<std.json.Value>(text)? } else { return .None }
+    let r = pf.scene.json.at(root, "response")
+    if r is .Null { return .None }
+    let items: Vec<Find> = []
+    let count: u64 = 0
+    for v in pf.scene.list(r, "publishedfiledetails") { count += 1; if read_item(v) is .Ok(f) { items.push(f) } }
+    .Some(Page { items, next: loose_text(r, "next_cursor"), count, total: if pf.scene.json.has(r, "total") { .Some(std.num.max(loose(r, "total"), 0).to_u64()) } else { .None } })
+}
+
+/// Puts a search first in the list of recent ones, without a second copy, eight at most.
+pub fn remember(mut list: Vec<str>, text: str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    let kept: Vec<str> = [t.clone()]
+    for x in list { if !same(x, t) && kept.len() < 8 { kept.push(x.clone()) } }
+    list = kept
+}
+
+/// Whether a release tag like "v8.1.0" is later than a version like "8.0.3".
+pub fn newer(tag: str, than: str) -> bool {
+    let (a, b) = (parts(tag), parts(than))
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let (x, y) = (a.get(i) ?? 0, b.get(i) ?? 0)
+        if x != y { return x > y }
+    }
+    false
+}
+priv fn parts(v: str) -> Vec<u64> { [p.parse_u64() ?? 0 for p in v.trim_matches("v").split(".")] }
+
+test "links and item numbers" {
+    assert item_id(" 3345509823 ") == .Some("3345509823")
+    assert item_id("https://steamcommunity.com/sharedfiles/filedetails/?id=3345509823&searchtext=x") == .Some("3345509823")
+    assert item_id("www.steamcommunity.com/workshop/filedetails/?l=en&id=3345509823") == .Some("3345509823")
+    assert item_id("steam://url/CommunityFilePage/3345509823") == .Some("3345509823")
+    assert item_id("https://steamcommunity.com.evil.org/filedetails/?id=3345509823") is .None
+    assert item_id("../../3345509823") is .None && item_id("12345") is .None
+}
+
+test "a search becomes Steam's parameters" {
+    let q = Query { text: " rain & city ", sort: .Relevance }
+    assert q.filters.apply("scene") && q.filters.apply("anime") && !q.filters.apply("rain")
+    let s = form(q.pairs("*"))
+    assert s.contains("query_type=12") && s.contains("search_text=rain%20%26%20city") && s.contains("cursor=%2A")
+    assert s.contains("requiredtags%5B0%5D=Scene") && s.contains("requiredtags%5B1%5D=Anime") && s.contains("match_all_tags=true")
+    assert s.contains("excludedtags%5B1%5D=Mature") && !s.contains("days=")
+    q.text = ""
+    assert form(q.pairs("*")).contains("query_type=3&days=7")
+    let back = std.json.decode<Query>(std.json.encode(q))?
+    assert back == q
+}
+
+test "items, refusals and descriptions" {
+    let p = read_page("{\"response\":{\"total\":\"2\",\"next_cursor\":\"abc\",\"publishedfiledetails\":[{\"result\":1,\"publishedfileid\":\"3345509823\",\"title\":\"A\",\"file_size\":\"12\",\"banned\":false,\"consumer_app_id\":431960,\"tags\":[{\"tag\":\"Scene\"}],\"short_description\":\"[b]Hi[/b] [img]http://x[/img][list][*]one[/list]\"},{\"result\":9,\"publishedfileid\":\"3345509824\"}]}}")
+    let .Some(page) = p else { assert false; return }
+    assert page.count == 2 && page.items.len() == 1 && page.total == .Some(2) && page.next == "abc"
+    assert page.items[0].size == 12 && page.items[0].kind() == .Scene && page.items[0].summary == "Hi • one"
+    assert read_page("<html>") is .None
+}
+
+test "recent searches and versions" {
+    let r: Vec<str> = ["Rain", "b"]
+    remember(mut r, " rain ")
+    assert r == ["rain", "b"]
+    assert newer("v8.1.0", "8.0.9") && !newer("v8.0.0", "8.0.0") && !newer("v7.9", "8.0.0") && newer("8.0.0.1", "8.0.0")
+}
