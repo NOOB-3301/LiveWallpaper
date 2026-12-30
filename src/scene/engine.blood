@@ -754,6 +754,9 @@ priv fn blit(cb: pf.mac.Id, from_: pf.mac.Id, to: pf.mac.Id) needs { pf.gpu.Meta
     pf.gpu.Metal.end(b)
 }
 
+/// Seconds the parallax takes to catch up with the pointer.
+pub fn Engine.delay(e: Engine) -> f32 { match e.look.shift { .Some(s) => s.delay, .None => 0.1 } }
+
 /// Whether some layer reads the screen, which a drawable must allow.
 pub fn Engine.reads_frame(e: Engine) -> bool { (e.items.any { t => t.reads_frame }) || (e.drawn.any { d => d.flock.any { f => f.normal != NONE } }) }
 

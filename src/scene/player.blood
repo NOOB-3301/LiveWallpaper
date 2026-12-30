@@ -1,0 +1,260 @@
+/// Plays one scene at a time on any number of screens, on a thread of its own.
+///
+/// Orders come through a channel and drawing happens between them, so nobody waits for a frame. A
+/// scene in which nothing moves is drawn once and the thread then sleeps until the next order.
+namespace pf.scene
+
+/// How a scene is shown; all of it is sent whenever some of it changes.
+pub struct Settings {
+    playing: bool = true
+    /// False while nobody can see the desktop: no frames, no sound, less memory.
+    visible: bool = true
+    /// 0 is as fast as the screen.
+    fps: f32 = 30.0
+    /// Share of the screen's pixels to draw.
+    scale: f32 = 1.0
+    fit: Fit = .Blurred
+    pan: [f32; 2] = [0.0, 0.0]
+    zoom: f32 = 1.0
+    muted: bool = true
+    volume: f32 = 1.0
+    /// Whether the scene hears what the Mac plays.
+    listens: bool = false
+    /// The wallpaper's own settings: name and JSON value.
+    props: Vec<(str, str)> = []
+}
+
+/// A layer to draw into, and its size in pixels.
+@derive(Copy)
+pub struct Screen { layer: pf.mac.Id, w: u64, h: u64 }
+
+pub enum Order {
+    /// Replaces what plays. `ticket` comes back with the answer.
+    Load { ticket: u64, path: str }
+    Unload
+    Screens { all: Vec<Screen> }
+    Set { settings: Settings }
+    Button { down: bool }
+    Bands { left: Vec<f32>, right: Vec<f32> }
+    /// Ends the thread.
+    Quit
+}
+
+pub enum Answer { Ready { ticket: u64, warnings: Vec<str> }, Failed { ticket: u64, why: str } }
+
+priv struct Player {
+    engine: Vec<Engine> = []
+    sounds: Sounds = Sounds {}
+    screens: Vec<Screen> = []
+    s: Settings = Settings {}
+    time: f32 = 0.0
+    last: u64 = 0
+    /// Something changed since the last frame.
+    dirty: bool = true
+    animated: bool = false
+    parallax: [f32; 2] = [0.5, 0.5]
+    down: bool = false
+    /// Counts the frames that may still go out before one has been shown.
+    room: pf.mac.Id
+    shown: pf.mac.Id
+    spent: Option<pf.mac.Id> = .None
+    stats: Stats = Stats {}
+}
+
+@derive(Copy)
+pub struct Stats { frames: u64 = 0, gpu: f64 = 0.0 }
+
+/// Opens the wallpaper at `path` with its own settings; the shared assets lie two folders up.
+pub fn open(path: str) -> Engine needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } fails { Error } {
+    let folder = path[0..path.rfind("/") ?? 0]
+    let library = folder[0..folder.rfind("/") ?? 0]
+    let project = std.json.Value.parse(std.sys.Fs.read_text("$folder/project.json") ?? "null") ?? .Null
+    Engine.load(Vfs.open(path, "${library[0..library.rfind("/") ?? 0]}/WallpaperEngineAssets")?, Props.of(properties(project)))?
+}
+
+/// The render thread. `answer` is called on it, once for every `Load`.
+pub fn play(orders: std.sync.Channel<Order>, answer: (move Answer) -> ()) -> Stats needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+    let room = pf.mac.App.semaphore(2)
+    let p = Player { room, shown: pf.mac.giver(room) }
+    let next = std.sys.Clock.now()
+    loop {
+        // While the button is held a script may be dragging something: keep drawing.
+        let drawing = p.s.playing && p.s.visible && !p.engine.is_empty() && !p.screens.is_empty() && (p.animated || p.dirty || p.down)
+        let now = std.sys.Clock.now()
+        let order: Option<Order> = if !drawing { .Some(orders.recv() ?? .Quit) } else {
+            let got = orders.recv_timeout(if next > now { next - now } else { 0 })
+            match move got { .Ok(o) => .Some(o), .Err(e) => if e is .Timeout { .None } else { .Some(.Quit) } }
+        }
+        match move order {
+            .Some(.Quit) => break
+            .Some(o) => {
+                let pool = pf.mac.Objc.pool_push()
+                let a = p.obey(move o)
+                pf.mac.Objc.pool_pop(pool)
+                match move a { .Some(a) => answer(move a), .None => {} }
+            }
+            .None => {
+                let period = if p.s.fps > 0.0 { (1000000000.0 / p.s.fps).to_u64() } else { 16_000_000 }
+                // A steady beat; after a stall it starts again from now and does not hurry.
+                next = std.num.max(next + period, std.sys.Clock.now())
+                pf.mac.pooled() { p.frame() }
+            }
+        }
+    }
+    p.unload()
+    p.stats
+}
+
+priv fn Player.unload(mut p: Player) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av, pf.gpu.Metal, script.Js } {
+    p.sounds.close()
+    p.settle()
+    while !p.engine.is_empty() { (p.engine.pop() ?? { break }).close() }
+    p.dirty = true
+    p.time = 0.0
+}
+
+priv fn Player.obey(mut p: Player, move o: Order) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+    let answer: Option<Answer> = .None
+    match move o {
+        .Load { ticket, path } => {
+            p.unload()
+            match try { open(path)? } {
+                .Ok(e) => {
+                    p.sounds = Sounds.load(mut e)
+                    answer = .Some(.Ready { ticket, warnings: e.warnings.clone() })
+                    p.engine.push(e)
+                    p.apply()
+                    p.fit_screens()
+                    p.last = std.sys.Clock.now()
+                }
+                .Err(e) => answer = .Some(.Failed { ticket, why: e.msg })
+            }
+        }
+        .Unload => p.unload()
+        .Screens { all } => {
+            for s in p.screens { pf.mac.Objc.release(s.layer) }
+            p.screens = all
+            for s in p.screens { let _ = pf.mac.Objc.retain(s.layer) }
+            p.fit_screens()
+        }
+        .Set { settings } => {
+            let (old, scale) = (p.s.playing && p.s.visible, p.s.scale)
+            p.s = settings
+            if p.s.playing && p.s.visible && !old { p.last = std.sys.Clock.now() }
+            if !p.s.visible { for e in mut p.engine { e.trim() } }
+            if p.s.scale != scale { p.fit_screens() }
+            p.apply()
+        }
+        .Button { down } => p.down = down
+        .Bands { left, right } => {
+            // A new sound alone does not make a still scene draw.
+            if p.s.listens { for e in mut p.engine { e.audio = [left.clone(), right.clone()] } }
+            return .None
+        }
+        .Quit => {}
+    }
+    p.dirty = true
+    p.sounds.set(p.s.playing && p.s.visible && !p.s.muted && !p.engine.is_empty(), p.s.volume)
+    answer
+}
+
+/// Hands the settings to the scene; only properties with a new value make it rebuild.
+priv fn Player.apply(mut p: Player) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, script.Js } {
+    for e in mut p.engine {
+        e.fit = p.s.fit
+        e.pan = p.s.pan
+        e.zoom = std.f32.max(p.s.zoom, 0.05)
+        if !p.s.listens { e.audio = [Vec.filled(64, 0.0), Vec.filled(64, 0.0)] }
+        for (name, json) in p.s.props {
+            let value = std.json.Value.parse(json) ?? { continue }
+            if e.props.map.get_view(name) is .Some(old) && std.json.encode(old) == std.json.encode(value) { continue }
+            e.set_property(name, value)
+        }
+        p.animated = e.is_animated()
+    }
+}
+
+priv fn Player.fit_screens(p: Player) needs { pf.mac.App } {
+    let scale = std.f32.clamp(p.s.scale, 0.1, 1.0).to_f64()
+    for e in p.engine { for s in p.screens {
+        pf.mac.App.set_device(s.layer, e.gpu.device)
+        pf.mac.App.set_format(s.layer, pf.gpu.TARGET)
+        pf.mac.App.set_only(s.layer, !e.reads_frame())
+        // Two pictures in turn: less memory, and a wallpaper does not need a deep queue.
+        pf.mac.App.set_drawables(s.layer, 2)
+        pf.mac.App.set_size(s.layer, pf.mac.Size { w: std.f64.max(s.w.to_f64() * scale, 1.0), h: std.f64.max(s.h.to_f64() * scale, 1.0) })
+    } }
+}
+
+/// Counts the last frame's GPU time, waiting for it if it still draws.
+priv fn Player.settle(mut p: Player) needs { pf.mac.Objc, pf.gpu.Metal } {
+    let .Some(cb) = p.spent else { return }
+    pf.gpu.Metal.wait(cb)
+    p.stats.gpu += pf.gpu.Metal.gpu_end(cb) - pf.gpu.Metal.gpu_start(cb)
+    p.stats.frames += 1
+    pf.mac.Objc.release(cb)
+    p.spent = .None
+}
+
+/// Where the pointer is on the main screen, 0 to 1 from the top left.
+priv fn pointer() -> [f32; 2] needs { pf.mac.Av, pf.mac.App } {
+    let .Some(e) = pf.mac.App.mouse_event(.None) else { return [0.5, 0.5] }
+    let (at, r) = (pf.mac.App.mouse_at(e), pf.mac.App.display_bounds(pf.mac.App.main_display()))
+    pf.mac.Av.cf_release(e)
+    [((at.x - r.x) / std.f64.max(r.w, 1.0)).to_f32(), ((at.y - r.y) / std.f64.max(r.h, 1.0)).to_f32()]
+}
+
+priv fn Player.frame(mut p: Player) needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+    // After a stall (a change of Space, a busy window server) finished frames queue up and the picture
+    // would lag for good. Leaving a beat out lets the queue drain; the clock catches up after it.
+    let now = std.sys.Clock.now()
+    let passed = (now - std.num.min(p.last, now)).to_f64() / 1000000000.0
+    let counted = pf.mac.App.take(p.room, 0) == 0
+    // But a frame that never gets shown must not stop the drawing either.
+    if !counted && passed < 0.25 { return }
+    let period = if p.s.fps > 0.0 { 1.0 / p.s.fps } else { 0.0 }
+    let dt = std.f64.min(passed, 0.25).to_f32()
+    // Frames are shown on an even beat, so one that is about on time moves the clock by just that;
+    // the jitter of waking up would otherwise show as uneven motion.
+    if dt > 0.5 * period && dt < 1.5 * period { dt = period }
+    p.last = now
+    p.time += dt
+    if !p.draw(dt, period, counted) && counted { let _ = pf.mac.App.give(p.room) }
+}
+
+/// Draws the scene on every screen; false when nothing went out.
+priv fn Player.draw(mut p: Player, dt: f32, period: f32, counted: bool) -> bool needs { std.sys.Fs, std.sys.Clock, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av, pf.mac.App, script.Js } {
+    p.settle()
+    let at = pointer()
+    let sent = false
+    for e in mut p.engine {
+        let ease = std.f32.min(dt / std.f32.max(e.delay(), 0.0001), 1.0)
+        for i in 0..2 { p.parallax[i] += (at[i] - p.parallax[i]) * ease }
+        let now = Input { time: p.time, dt, pointer: at, down: p.down, parallax: p.parallax }
+        let out: Vec<(pf.mac.Id, pf.gpu.Target)> = []
+        for s in p.screens {
+            let .Some(d) = pf.mac.App.drawable(s.layer) else { continue }
+            let t = pf.mac.App.texture(d)
+            out.push((d, pf.gpu.Target { t, w: pf.gpu.Metal.width(t), h: pf.gpu.Metal.height(t) }))
+        }
+        if out.is_empty() { return false }
+        // One command buffer for all screens: they share the memory of the steps in between.
+        let .Some(cb) = pf.gpu.Metal.command_buffer(e.gpu.queue) else { return false }
+        e.step(now, [out[0].1.w.to_f32(), out[0].1.h.to_f32()])
+        for (_, t) in out {
+            if (try { e.encode(cb, t, now)? }) is .Err(x) { e.warnings.push(x.msg); p.s.playing = false; return false }
+        }
+        if counted { pf.mac.App.on_presented(out[0].0, p.shown) }
+        for (d, _) in out {
+            // The window server keeps a frame up for at least this long, which makes rates below the
+            // screen's even; the margin keeps a frame that is a little early from missing its turn.
+            if period > 0.0 { pf.mac.App.present_after(cb, d, period.to_f64() * 0.9) } else { pf.gpu.Metal.present(cb, d) }
+        }
+        pf.gpu.Metal.commit(cb)
+        p.spent = .Some(pf.mac.Objc.retain(cb))
+        p.dirty = false
+        p.animated = e.is_animated()
+        sent = true
+    }
+    sent
+}

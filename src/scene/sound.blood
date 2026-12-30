@@ -1,0 +1,43 @@
+/// The music and ambience a scene plays while it is on screen, through the system's own player.
+namespace pf.scene
+
+@derive(Copy)
+priv struct Voice { player: pf.mac.Id, volume: f32 }
+
+pub struct Sounds { priv voices: Vec<Voice> = [], priv playing: bool = false, priv volume: f32 = -1.0 }
+
+/// Reads the scene's sounds, silent until `set`. What cannot be played becomes a warning.
+pub fn Sounds.load(mut e: Engine) -> Sounds needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av } {
+    let s = Sounds {}
+    for x in e.scene.sounds {
+        if x.silent || x.files.is_empty() || !x.visible.truthy(e.props) { continue }
+        // shortcut: a playlist plays its first file on a loop, and gaps between plays are ignored;
+        // upgrade when a scene with several files needs it.
+        let file = x.files[0]
+        let opened = pf.mac.pooled() { e.vfs.with(file) { bytes =>
+            pf.mac.Av.sound(pf.mac.Objc.alloc(pf.mac.class(c"AVAudioPlayer")), pf.mac.Objc.data(pf.mac.class(c"NSData"), bytes), .None)
+        } }
+        let .Some(player) = opened else { e.warnings.push("sound $file: missing"); continue }
+        let .Some(player) = player else { e.warnings.push("sound $file: format not supported"); continue }
+        pf.mac.Av.set_loops(player, if x.single { 0 } else { -1 })
+        let _ = pf.mac.Av.prepare(player)
+        s.voices.push(Voice { player, volume: std.f32.clamp(x.volume.num(e.props, 1.0), 0.0, 1.0) })
+    }
+    s
+}
+
+/// Starts or pauses everything; `volume` is the user's level, on top of each sound's own.
+pub fn Sounds.set(mut s: Sounds, play: bool, volume: f32) needs { pf.mac.Av } {
+    for v in s.voices {
+        if volume != s.volume { pf.mac.Av.set_volume(v.player, v.volume * volume) }
+        if play && !s.playing { let _ = pf.mac.Av.play_sound(v.player) }
+        if !play && s.playing { pf.mac.Av.pause_sound(v.player) }
+    }
+    s.playing = play
+    s.volume = volume
+}
+
+pub fn Sounds.close(mut s: Sounds) needs { pf.mac.Objc, pf.mac.Av } {
+    for v in s.voices { pf.mac.Av.stop_sound(v.player); pf.mac.Objc.release(v.player) }
+    s.voices.clear()
+}

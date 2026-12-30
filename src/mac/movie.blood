@@ -30,6 +30,15 @@ pub shareable extern service Av {
     @objc("startReading") fn start(reader: Id) -> bool;
     @objc("cancelReading") fn cancel(reader: Id);
     @objc("copyNextSampleBuffer") fn next(output: Id) -> Option<Id>;
+
+    // Sounds.
+    @objc("initWithData:error:") fn sound(o: Id, data: Id, error: Option<Id>) -> Option<Id>;
+    @objc("setNumberOfLoops:") fn set_loops(p: Id, n: i64);
+    @objc("prepareToPlay") fn prepare(p: Id) -> bool;
+    @objc("setVolume:") fn set_volume(p: Id, v: f32);
+    @objc("play") fn play_sound(p: Id) -> bool;
+    @objc("pause") fn pause_sound(p: Id);
+    @objc("stop") fn stop_sound(p: Id);
 }
 
 /// One pass over the movie, from some time to its end.

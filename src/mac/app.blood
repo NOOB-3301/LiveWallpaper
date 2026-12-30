@@ -1,0 +1,218 @@
+/// The app around the pictures: events, windows, layers, notifications.
+///
+/// Everything the system calls back about becomes a `Signal` in the main thread's own event queue,
+/// so the state of the app is plain local data of one loop, and a quiet app never wakes up.
+namespace pf.mac
+
+@derive(Copy) @repr(C) pub struct Point { x: f64, y: f64 }
+
+pub shareable extern service App {
+    @objc("sharedApplication") fn shared(class: Id) -> Id;
+    @objc("setActivationPolicy:") fn set_policy(app: Id, v: i64) -> bool;
+    @objc("setDelegate:") fn set_delegate(app: Id, d: Id);
+    @objc("finishLaunching") fn launched(app: Id);
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: Id, mask: u64, until: Id, mode: Id, take: bool) -> Option<Id>;
+    @objc("sendEvent:") fn send_event(app: Id, e: Id);
+    @objc("postEvent:atStart:") fn post(app: Id, e: Id, first: bool);
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn other_event(class: Id, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: Option<Id>, subtype: i16, a: i64, b: i64) -> Option<Id>;
+    @objc("type") fn event_type(e: Id) -> u64;
+    @objc("subtype") fn event_subtype(e: Id) -> i16;
+    @objc("data1") fn event_a(e: Id) -> i64;
+    @objc("data2") fn event_b(e: Id) -> i64;
+    @objc("dateWithTimeIntervalSinceNow:") fn date_in(class: Id, seconds: f64) -> Id;
+    @objc("distantFuture") fn never(class: Id) -> Id;
+
+    // Classes made at run time, for the system to call.
+    fn class_pair(parent: Id, name: std.ffi.CStr, extra: u64) -> Option<Id> = "objc_allocateClassPair"
+    fn class_done(c: Id) = "objc_registerClassPair"
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn add_note(c: Id, sel: u64, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, Id) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_watch(c: Id, sel: u64, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64, u64, u64, u64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("pf_note") fn note_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, Id) -> ()>;
+    @c_symbol("pf_action") fn action_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, Id) -> ()>;
+    @c_symbol("pf_watch") fn watch_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64, u64, u64, u64) -> ()>;
+
+    // Notifications.
+    @objc("defaultCenter") fn center(class: Id) -> Id;
+    @objc("sharedWorkspace") fn workspace(class: Id) -> Id;
+    @objc("notificationCenter") fn workspace_center(w: Id) -> Id;
+    @objc("addObserver:selector:name:object:") fn observe(center: Id, target: Id, sel: u64, name: Id, object: Option<Id>);
+    @objc("addObserver:selector:name:object:suspensionBehavior:") fn observe_all(center: Id, target: Id, sel: u64, name: Id, object: Option<Id>, behavior: u64);
+    @objc("removeObserver:") fn unobserve(center: Id, target: Id);
+    @objc("name") fn note_name(note: Id) -> Id;
+    @objc("tag") fn tag(o: Id) -> i64;
+    @objc("addObserver:forKeyPath:options:context:") fn watch(o: Id, target: Id, path: Id, options: u64, context: u64);
+    @objc("removeObserver:forKeyPath:") fn unwatch(o: Id, target: Id, path: Id);
+
+    // Screens and windows.
+    @objc("screens") fn screens(class: Id) -> Id;
+    @objc("frame") fn frame(o: Id) -> Rect;
+    @objc("backingScaleFactor") fn scale(screen: Id) -> f64;
+    @objc("deviceDescription") fn description(screen: Id) -> Id;
+    @objc("integerValue") fn integer(o: Id) -> i64;
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: Id, move r: Rect, style: u64, backing: u64, later: bool) -> Id;
+    @objc("setFrame:display:") fn set_frame(w: Id, move r: Rect, display: bool);
+    @objc("setReleasedWhenClosed:") fn set_released(w: Id, v: bool);
+    @objc("setLevel:") fn set_level(w: Id, v: i64);
+    fn level(key: i32) -> i32 = "CGWindowLevelForKey"
+    @objc("setCollectionBehavior:") fn set_behavior(w: Id, v: u64);
+    @objc("setIgnoresMouseEvents:") fn set_ignores_mouse(w: Id, v: bool);
+    @objc("setHasShadow:") fn set_shadow(w: Id, v: bool);
+    @objc("setCanHide:") fn set_can_hide(w: Id, v: bool);
+    @objc("setExcludedFromWindowsMenu:") fn set_excluded(w: Id, v: bool);
+    @objc("setBackgroundColor:") fn set_background(w: Id, c: Id);
+    @objc("blackColor") fn black(class: Id) -> Id;
+    @objc("contentView") fn view(w: Id) -> Id;
+    @objc("setLayer:") fn set_layer(v: Id, l: Id);
+    @objc("setWantsLayer:") fn set_wants_layer(v: Id, on: bool);
+    @objc("orderFrontRegardless") fn show(w: Id);
+    @objc("close") fn close(w: Id);
+    @objc("occlusionState") fn occlusion(w: Id) -> u64;
+
+    // Layers.
+    @objc("setContentsScale:") fn set_scale(l: Id, v: f64);
+    @objc("setDevice:") fn set_device(l: Id, d: Id);
+    @objc("setPixelFormat:") fn set_format(l: Id, v: u64);
+    @objc("setFramebufferOnly:") fn set_only(l: Id, v: bool);
+    @objc("setMaximumDrawableCount:") fn set_drawables(l: Id, n: u64);
+    @objc("setDrawableSize:") fn set_size(l: Id, move s: Size);
+    @objc("nextDrawable") fn drawable(l: Id) -> Option<Id>;
+    @objc("texture") fn texture(drawable: Id) -> Id;
+    @objc("presentDrawable:afterMinimumDuration:") fn present_after(cb: Id, drawable: Id, seconds: f64);
+    @objc("addPresentedHandler:") fn on_presented(drawable: Id, block: Id);
+    fn semaphore(n: i64) -> Id = "dispatch_semaphore_create"
+    fn take(s: Id, until: u64) -> i64 = "dispatch_semaphore_wait"
+    fn give(s: Id) -> i64 = "dispatch_semaphore_signal"
+
+
+    // Blocks, laid out by hand: see `block`.
+    @c_symbol("_NSConcreteGlobalBlock") fn block_class() -> std.ffi.Ptr<u8>;
+    @c_symbol("pf_give") fn give_imp() -> std.ffi.CFn<fn(Id, Id) -> ()>;
+    @c_symbol("pf_button") fn button_imp() -> std.ffi.CFn<fn(Id, Id) -> ()>;
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn poke(to: u64, @ptr words: [u64], bytes: u64) -> u64 = "memcpy"
+    fn peek(mut out: u64, from_: u64, bytes: u64) -> u64 = "memcpy"
+
+    // The pointer.
+    fn mouse_event(source: Option<Id>) -> Option<Id> = "CGEventCreate"
+    fn mouse_at(e: Id) -> Point = "CGEventGetLocation"
+    fn main_display() -> u32 = "CGMainDisplayID"
+    fn display_bounds(d: u32) -> Rect = "CGDisplayBounds"
+    @objc("addGlobalMonitorForEventsMatchingMask:handler:") fn monitor(class: Id, mask: u64, block: Id) -> Option<Id>;
+    @objc("removeMonitor:") fn unmonitor(class: Id, m: Id);
+}
+
+/// What woke the main loop. A name in `Note` is ours to release: read it with `Signal.name`.
+@derive(Copy)
+pub enum Signal { Note { name: Id }, Action { tag: i64 }, Watch { from_: i64 }, Button { down: bool }, Post { kind: i64 } }
+
+priv fn send(subtype: i16, a: i64) needs { Objc, App } {
+    let p = Objc.pool_push()
+    if App.other_event(class(c"NSEvent"), 15, Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, .None, subtype, a, 0) is .Some(e) {
+        App.post(App.shared(class(c"NSApplication")), e, false)
+    }
+    Objc.pool_pop(p)
+}
+
+/// Wakes the main loop from any thread.
+pub fn post(kind: i64) needs { Objc, App } { send(4, kind) }
+
+@c_fn("pf_note")
+pub fn note_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, note: Id) { provide { Objc, App } { send(0, Objc.retain(App.note_name(note)).raw.to_i64()) } }
+@c_fn("pf_action")
+pub fn action_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, sender: Id) { provide { Objc, App } { send(1, App.tag(sender)) } }
+@c_fn("pf_watch")
+pub fn watch_imp(_this: std.ffi.Ptr<u8>, _cmd: u64, _path: u64, _of: u64, _change: u64, context: u64) { provide { Objc, App } { send(2, context.to_i64()) } }
+
+/// An Objective-C block that calls `f` and carries one word for it. It is marked as a constant of the
+/// program, so the system never copies or frees it: make each kind once and keep it.
+priv fn block(f: std.ffi.CFn<fn(Id, Id) -> ()>, word: u64) -> Id needs { App } {
+    let at = App.calloc(1, 56)
+    // Class, flags (global), code, descriptor, our word; then the descriptor: reserved, size.
+    let _ = App.poke(at, [App.block_class().raw(), 0x10000000, f.raw(), at + 40, word, 0, 40], 56)
+    Id { raw: at }
+}
+
+/// A block that gives `s` back each time a frame has been on screen.
+pub fn giver(s: Id) -> Id needs { App } { block(App.give_imp(), s.raw) }
+
+@c_fn("pf_give")
+pub fn give_imp(self_: Id, _drawable: Id) {
+    provide { App } {
+        let s: u64 = 0
+        let _ = App.peek(mut s, self_.raw + 32, 8)
+        let _ = App.give(Id { raw: s })
+    }
+}
+
+/// A block that reports the left button, for `App.monitor`.
+pub fn button_block() -> Id needs { App } { block(App.button_imp(), 0) }
+
+@c_fn("pf_button")
+pub fn button_imp(_self: Id, event: Id) { provide { Objc, App } { send(3, if App.event_type(event) == 1 { 1 } else { 0 }) } }
+
+/// The object system callbacks go to. One is enough for the whole app.
+pub fn receiver() -> Id needs { Objc, App } {
+    if Objc.class_named(c"PaperFlowReceiver") is .Some(c) { return Objc.make(c) }
+    let .Some(c) = App.class_pair(class(c"NSObject"), c"PaperFlowReceiver", 0) else { return Objc.make(class(c"NSObject")) }
+    let _ = App.add_note(c, App.selector(c"note:"), App.note_imp(), c"v@:@")
+    let _ = App.add_note(c, App.selector(c"action:"), App.action_imp(), c"v@:@")
+    let _ = App.add_watch(c, App.selector(c"observeValueForKeyPath:ofObject:change:context:"), App.watch_imp(), c"v@:@@@^v")
+    App.class_done(c)
+    Objc.make(c)
+}
+
+/// Waits for the next signal, handling ordinary events meanwhile; `.None` once `seconds` have passed.
+pub fn wait(app: Id, seconds: Option<f64>) -> Option<Signal> needs { Objc, App } {
+    let p = Objc.pool_push()
+    defer Objc.pool_pop(p)
+    let dates = class(c"NSDate")
+    let until = match seconds { .Some(s) => App.date_in(dates, std.f64.max(s, 0.0)), .None => App.never(dates) }
+    let mode = string("kCFRunLoopDefaultMode")
+    defer Objc.release(mode)
+    loop {
+        let e = App.next_event(app, std.u64.MAX, until, mode, true)?
+        if App.event_type(e) != 15 { App.send_event(app, e); continue }
+        let a = App.event_a(e)
+        match App.event_subtype(e) {
+            0 => { if from_raw(a.to_u64()) is .Some(name) { return .Some(.Note { name }) } }
+            1 => return .Some(.Action { tag: a })
+            2 => return .Some(.Watch { from_: a })
+            3 => return .Some(.Button { down: a == 1 })
+            4 => return .Some(.Post { kind: a })
+            _ => App.send_event(app, e)
+        }
+    }
+}
+
+test "signals arrive in order, and waiting ends in time" {
+    provide { Objc, App, Notify } {
+        let app = App.shared(class(c"NSApplication"))
+        post(7)
+        post(8)
+        assert wait(app, .Some(1.0)) is .Some(.Post { kind: 7 })
+        assert wait(app, .Some(1.0)) is .Some(.Post { kind: 8 })
+        assert wait(app, .Some(0.01)) is .None
+        let (r, name) = (receiver(), string("pf.test"))
+        let center = App.center(class(c"NSNotificationCenter"))
+        App.observe(center, r, App.selector(c"note:"), name, .None)
+        Notify.send(center, name, .None)
+        let .Some(.Note { name: n }) = wait(app, .Some(1.0)) else { assert false; return }
+        assert text(n) == "pf.test"
+        App.unobserve(center, r)
+        for o in [n, r, name] { Objc.release(o) }
+    }
+}
+test "a frame that was shown gives its place back" {
+    provide { Objc, App, Notify } {
+        let s = App.semaphore(0)
+        let b = giver(s)
+        assert App.take(s, 0) != 0
+        Notify.each(Objc.one(class(c"NSDictionary"), string("v"), string("k")), b)
+        assert App.take(s, 0) == 0
+    }
+}
+priv extern service Notify {
+    @objc("enumerateKeysAndObjectsUsingBlock:") fn each(d: Id, b: Id);
+    @objc("postNotificationName:object:") fn send(center: Id, name: Id, object: Option<Id>); }

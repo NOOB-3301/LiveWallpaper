@@ -1,0 +1,71 @@
+/// Borderless windows between the desktop picture and its icons, one for each screen.
+namespace pf.mac
+
+@derive(Copy)
+pub struct Pane { window: Id, layer: Id, screen: i64, w: u64, h: u64 }
+
+pub struct Desktop { priv kind: std.ffi.CStr, panes: Vec<Pane> = [] }
+
+/// Joins the window server as a background app: no Dock icon, no menu bar.
+pub fn start_app() -> Id needs { Objc, App } {
+    let app = App.shared(class(c"NSApplication"))
+    let _ = App.set_policy(app, 1)
+    App.launched(app)
+    app
+}
+
+/// Covers every screen with a layer of class `kind`.
+pub fn Desktop.open(kind: std.ffi.CStr) -> Desktop needs { Objc, App } {
+    let d = Desktop { kind }
+    d.rebuild()
+    d
+}
+
+pub fn Desktop.none() -> Desktop { Desktop { kind: c"CALayer" } }
+
+/// Follows a change of screens with new windows; the old layers are gone after this.
+pub fn Desktop.rebuild(mut d: Desktop) needs { Objc, App } {
+    d.close()
+    pooled() {
+        let all = App.screens(class(c"NSScreen"))
+        for i in 0..Objc.count(all) {
+            let screen = Objc.item(all, i)
+            let (r, scale) = (App.frame(screen), App.scale(screen))
+            let window = App.init_window(Objc.alloc(class(c"NSWindow")), r, 0, 2, false)
+            App.set_released(window, false)
+            // One above the desktop picture, on every Space, and out of the way of the pointer.
+            App.set_level(window, App.level(2).to_i64() + 1)
+            App.set_behavior(window, 1 | 16 | 64 | 256)
+            App.set_ignores_mouse(window, true)
+            App.set_shadow(window, false)
+            App.set_can_hide(window, false)
+            App.set_excluded(window, true)
+            App.set_background(window, App.black(class(c"NSColor")))
+            let layer = Objc.make(class(d.kind))
+            App.set_scale(layer, scale)
+            let view = App.view(window)
+            App.set_layer(view, layer)
+            App.set_wants_layer(view, true)
+            App.set_frame(window, r, false)
+            App.show(window)
+            d.panes.push(Pane { window, layer, screen: screen_number(screen), w: std.f64.round(r.w * scale).to_u64(), h: std.f64.round(r.h * scale).to_u64() })
+        }
+    }
+}
+
+/// The display's number, which stays the same while it is connected.
+pub fn screen_number(screen: Id) -> i64 needs { Objc, App } {
+    let key = string("NSScreenNumber")
+    defer Objc.release(key)
+    match Objc.value(App.description(screen), key) { .Some(n) => App.integer(n), .None => 0 }
+}
+
+pub fn Desktop.close(mut d: Desktop) needs { Objc, App } {
+    for p in d.panes { App.close(p.window); Objc.release(p.layer); Objc.release(p.window) }
+    d.panes.clear()
+}
+
+/// Whether other windows cover the desktop on every screen.
+pub fn Desktop.covered(d: Desktop) -> bool needs { App } { !d.panes.is_empty() && !(d.panes.any { p => App.occlusion(p.window) & 2 != 0 }) }
+
+pub fn Desktop.screens(d: Desktop) -> Vec<pf.scene.Screen> { [pf.scene.Screen { layer: p.layer, w: p.w, h: p.h } for p in d.panes] }
