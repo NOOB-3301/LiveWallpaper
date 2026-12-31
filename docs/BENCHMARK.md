@@ -18,7 +18,7 @@ Both renderers play the same eight Workshop scenes into a 2560 x 1664 layer at 3
 | Yor | 11.3% | 9.0% | 214 MB | 215 MB | 6.9 ms | 6.7 ms |
 | **Mean** | **18.6%** | **13.9%** | 289 MB | 267 MB | 9.2 ms | 10.9 ms |
 
-- **Processor:** Blood was lower in all 16 pairs. The two rounds came out 22% and 28% lower, so the trailer says "20%+".
+- **Processor:** Blood was lower in all 16 pairs. The two rounds came out 22% and 28% lower. The trailer shows the two means.
 - **Memory:** about the same. Some scenes use more, some less.
 - **GPU:** not a win. Blood is higher on average, mostly in Reze. The two versions do not draw identical pictures (version 8 fixed several scenes), and GPU time also moves with the GPU's clock speed.
 

@@ -11,9 +11,9 @@
 
 **Wallpaper Engine doesn't run on macOS. PaperFlow plays its scene and video wallpapers natively on your Mac, for free.**
 
-[![PaperFlow trailer: a grey paper desktop is clicked awake and becomes a pop-up world, then version 8 in Blood is compared with version 7 in Rust](assets/trailer/paperflow-trailer.webp)](assets/trailer/paperflow-trailer.mp4)
+[![PaperFlow trailer: blood runs through the name PaperFlow and a MacBook carved in white plaster, then version 8 in Blood is compared with version 7 in Rust](assets/trailer/paperflow-trailer.webp)](assets/trailer/paperflow-trailer.mp4)
 
-<sub>[Watch it with sound](assets/trailer/paperflow-trailer.mp4) (34 s, 1080p60). The trailer is a [Blood program](assets/trailer/paperflow.blood) too, rendered with [Bloodshot](https://github.com/anomalyco/bloodshot). Where the numbers come from: [benchmark](docs/BENCHMARK.md).</sub>
+<sub>[Watch it with sound](assets/trailer/paperflow-trailer.mp4) (25 s, 1080p60). The trailer is a [Blood program](assets/trailer/paperflow.blood) too, rendered with [Bloodshot](https://github.com/anomalyco/bloodshot). Where the numbers come from: [benchmark](docs/BENCHMARK.md).</sub>
 
 PaperFlow is a free, open-source (MIT) live wallpaper app for Apple silicon. Download wallpapers from the **Steam Workshop** with your own Steam account, or drop in your own videos. Set them on the desktop and the lock screen (macOS 26+), and rotate through a playlist on a timer. Scenes are drawn by our own Metal renderer that sleeps when nothing is moving, so it stays light on battery.
 
