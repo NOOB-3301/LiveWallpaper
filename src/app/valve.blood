@@ -336,7 +336,7 @@ priv fn fetch_shared(path: str, user: str, depot: Depot, cancel: std.sync.Atomic
     let before: u64 = 0
     let ran = try { run_tool(path, args, Limits { idle: 300.0 }, cancel, false, { b =>
         if b is .Line { .. } { return false }
-        let n = std.num.max(weight(places[0]), weight(places[1]))
+        let n = std.num.max(arrived(places[0]), arrived(places[1]))
         if n > before { before = n; say(.Shared { state: .Fetching { part: .Some(std.f64.min(0.99, n.to_f64() / std.num.max(depot.unpacked, 1).to_f64())) } }); true } else { false }
     })? }
     let .Ok(r) = ran else { return .Failed { why: "Steam’s tool could not be started." } }
@@ -379,6 +379,29 @@ pub fn good_name(user: str) -> bool {
     true
 }
 
+/// Bytes that have arrived under `path`. SteamCMD gives a file its full size first and then fills it in
+/// pieces of 1 MB in any order, so its size says nothing: this looks into the middle of each piece.
+priv fn arrived(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.lstat(path) ?? { return 0 }
+    if s.kind is .Dir {
+        let n: u64 = 0
+        for x in names(path) { n += arrived("$path/$x") }
+        return n
+    }
+    if !(s.kind is .File) || s.len == 0 { return 0 }
+    let fd = std.sys.Fs.open(path, .Read) ?? { return 0 }
+    let pieces = std.num.max(s.len >> 20, 1)
+    let piece = s.len / pieces
+    let filled: u64 = 0
+    for i in 0..pieces {
+        let b = std.bytes.Bytes.new()
+        let _ = try { std.sys.Fs.read_at(fd, i * piece + piece / 2, 64, mut b)? }
+        if b.view_of().any({ x => x != 0 }) { filled += 1 }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    s.len * filled / pieces
+}
+
 /// Tells how far a download is; it never goes back, and half a percent is the smallest step.
 priv fn further(shown: std.sync.Atomic<u64>, part: f64, id: str, say: (move Told) -> ()) {
     // 0 before the first word, then one more than the thousandths.
@@ -413,7 +436,7 @@ priv fn download(path: str, user: str, f: Find, cancel: std.sync.Atomic<bool>, s
             return false
         }
         let all: u64 = 0
-        for r in roots { for k in ["downloads", "content"] { all += weight("$r/steamapps/workshop/$k/$STEAM_APP/${f.id}") } }
+        for r in roots { for k in ["downloads", "content"] { all += arrived("$r/steamapps/workshop/$k/$STEAM_APP/${f.id}") } }
         if all == before { false } else {
             before = all
             further(shown, if f.size > 0 { all.to_f64() / f.size.to_f64() } else { 0.0 }, f.id, say)
@@ -441,4 +464,21 @@ test "Valve's text, sizes and names" {
     assert size_text(1530000000) == "1.5 GB" && size_text(250000000) == "250 MB" && size_text(2000000) == "2 MB"
     assert good_name("some_user") && !good_name("-x") && !good_name("a b")
     assert portion("[ 10%] Downloading update (50 of 200 KB)...") == .Some(0.25) && whole_word(" - Apps\t: 431960, 5", "431960")
+}
+
+test "a file counts only as far as it is filled" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("valve")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = "${dir.path()}"
+        let mb: u64 = 1048576
+        let file: Vec<u8> = Vec.filled(4 * mb, 0)
+        std.sys.Fs.write("$d/scene.pkg", file.clone())?
+        assert weight(d) == 4 * mb && arrived(d) == 0
+        for i in 2 * mb..3 * mb { file[i] = 7 }
+        std.sys.Fs.write("$d/scene.pkg", file.clone())?
+        assert arrived(d) == mb
+        std.sys.Fs.write("$d/project.json", std.bytes.of_str("{}{}{}{}"))?
+        assert arrived(d) == mb + 8 && arrived("$d/none") == 0
+    }
 }

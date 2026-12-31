@@ -89,7 +89,20 @@ function __toScript(field, v) {
 function __fromScript(v) {
 	if (v instanceof Vec2 || v instanceof Vec3 || v instanceof Vec4) return v.toString();
 	if (Array.isArray(v)) return v.join(' ');
+	// Any object with coordinates will do for a vector.
+	if (v !== null && typeof v === 'object' && 'x' in v) return ['x', 'y', 'z', 'w'].filter((k) => k in v).map((k) => __num(v[k], 0)).join(' ');
 	return v;
+}
+// What a script gives for `field`; a switch takes anything, as in any `if`.
+function __result(field, v) { return /(^|\.)visible$/.test(field) ? !!v : __fromScript(v); }
+
+// Keeps what a script gave; a number for a vector counts for every axis.
+function __keep(s, r) { s.value = typeof r === 'number' && (s.value instanceof Vec2 || s.value instanceof Vec3) ? new s.value.constructor(r, r, r) : r; }
+
+// The part of a layer that a script's value belongs to.
+function __owner(layer, field) {
+	const m = /^effects\[(\d+)\]/.exec(field);
+	return m && layer ? layer.getEffect(Number(m[1])) : layer;
 }
 
 // --- user properties declared by a script -------------------------------------------------
@@ -219,6 +232,8 @@ class Layer {
 	// Playback is not driven from scripts yet; the stubs keep scripts that call them from throwing.
 	getAnimation() { return __noopAnimation(); }
 	getTextureAnimation() { return __noopAnimation(); }
+	getParticleSystem() { return __noopAnimation(); }
+	getAnimationLayer() { return __noopAnimation(); }
 	// A stand-in video handle: it carries the commands to the renderer, which has the real movie.
 	getVideoTexture() { return new VideoTexture(this); }
 	play() {}
@@ -232,6 +247,7 @@ class Effect {
 	constructor(layer, index, s) { this._layer = layer; this._index = index; this._s = s; }
 	get name() { return this._s.name || ''; }
 	get visible() { return this._s.visible !== false; }
+	getAnimation() { return __noopAnimation(); }
 	set visible(v) { this._s.visible = !!v; __mark(this._layer, `effect:${this._index}:visible`, this._s.visible); }
 }
 
@@ -309,6 +325,7 @@ for (const field of Object.keys(__sceneFields)) {
 }
 globalThis.thisScene = thisScene;
 globalThis.thisLayer = null;
+globalThis.thisObject = null;
 
 // --- engine, input, audio -----------------------------------------------------------------
 
@@ -447,15 +464,16 @@ globalThis.__lw_begin = function (layerId, propsJson) {
 
 globalThis.__lw_register = function (id, ns, layerId, field, valueJson) {
 	const s = {
-		id, ns, field, layer: __layers.get(layerId) || null, failed: false,
+		id, ns, field, layer: __layers.get(layerId) || null, owner: __owner(__layers.get(layerId) || null, field), failed: false, over: false,
 		value: __toScript(field, JSON.parse(valueJson)),
 	};
 	__currentWorkshop = ns.__workshopId ? String(ns.__workshopId) : '';
 	globalThis.thisLayer = s.layer;
+	globalThis.thisObject = s.owner;
 	if (typeof ns.init === 'function') {
 		try {
 			const r = ns.init(s.value);
-			if (r !== undefined) s.value = r;
+			if (r !== undefined) __keep(s, r);
 		} catch (e) {
 			s.failed = true;
 			__lw_log(`script ${field}: init: ${e}`);
@@ -463,7 +481,7 @@ globalThis.__lw_register = function (id, ns, layerId, field, valueJson) {
 	}
 	__currentWorkshop = '';
 	__scripts.push(s);
-	return __takeEvents({ values: { [id]: __fromScript(s.value) } });
+	return __takeEvents({ values: { [id]: __result(field, s.value) } });
 };
 
 function __takeEvents(out) {
@@ -508,14 +526,20 @@ let __pressed = [];
 function __send(s, name, event) {
 	if (s.failed || typeof s.ns[name] !== 'function') return;
 	globalThis.thisLayer = s.layer;
+	globalThis.thisObject = s.owner;
 	try { s.ns[name](event); } catch (e) { __lw_log(`script ${s.field}: ${name}: ${e}`); }
 }
 
 // cursorDown/cursorUp/cursorClick go to scripts whose layer is under the pointer when the button
-// is pressed; cursorMove goes to every script, so a drag keeps following the pointer.
+// is pressed, cursorEnter/cursorLeave to those it moves on or off; cursorMove goes to every script, so a drag keeps following the pointer.
 function __cursorEvents(down) {
 	const event = { worldPosition: input.cursorWorldPosition, screenPosition: input.cursorScreenPosition };
 	input.cursorLeftDown = down;
+	for (const s of __scripts) {
+		if (typeof s.ns.cursorEnter !== 'function' && typeof s.ns.cursorLeave !== 'function') continue;
+		const over = !!s.layer && s.layer.visible && __contains(s.layer, event.worldPosition);
+		if (over !== s.over) { s.over = over; __send(s, over ? 'cursorEnter' : 'cursorLeave', event); }
+	}
 	if (down && !__wasDown) {
 		__pressed = __scripts.filter((s) => s.layer && s.layer.visible && __contains(s.layer, event.worldPosition));
 		for (const s of __pressed) __send(s, 'cursorDown', event);
@@ -566,11 +590,13 @@ globalThis.__lw_frame = function (json) {
 	for (const s of __scripts) {
 		if (s.failed || typeof s.ns.update !== 'function') continue;
 		globalThis.thisLayer = s.layer;
+		globalThis.thisObject = s.owner;
+		if (f.animated && s.id in f.animated) s.value = __toScript(s.field, f.animated[s.id]);
 		try {
 			const r = s.ns.update(s.value);
 			if (r !== undefined) {
-				s.value = r;
-				values[s.id] = __fromScript(r);
+				__keep(s, r);
+				values[s.id] = __result(s.field, s.value);
 			}
 		} catch (e) {
 			s.failed = true;

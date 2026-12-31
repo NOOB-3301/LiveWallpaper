@@ -61,7 +61,7 @@ vertex VOut lw_particle_vs(uint v [[vertex_id]], uint i [[instance_id]], constan
 }
 // Puppets are skinned here: a vertex follows up to four bones.
 struct Skin { packed_float3 at; packed_float2 uv; packed_ushort4 bone; packed_float4 weight; };
-struct SkinU { float4x4 mvp; float4 col; };
+struct SkinU { float4x4 mvp; float4 col; float2 part; };
 vertex VOut lw_puppet_vs(uint v [[vertex_id]], constant SkinU& u [[buffer(0)]],
                          const device float4x4* bones [[buffer(1)]], const device Skin* p [[buffer(16)]]) {
     Skin x = p[v];
@@ -71,7 +71,7 @@ vertex VOut lw_puppet_vs(uint v [[vertex_id]], constant SkinU& u [[buffer(0)]],
     }
     VOut o;
     o.pos = u.mvp * float4(at.xy, 0.0, 1.0);
-    o.uv = x.uv;
+    o.uv = x.uv * u.part;
     o.col = u.col;
     return o;
 }

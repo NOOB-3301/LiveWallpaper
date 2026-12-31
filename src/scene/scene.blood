@@ -194,6 +194,7 @@ pub struct Scene {
     layers: Vec<Layer> = []
     /// In file order.
     scripts: Vec<Script> = []
+    tracks: Vec<Track> = []
     sounds: Vec<Sound> = []
 }
 
@@ -213,7 +214,7 @@ pub fn Scene.load(v: Vfs, mut warnings: Vec<str>) -> Scene needs { std.sys.Fs } 
     }
     let s = Scene { width: json.num(ortho, "width", 1920.0).to_f32(), height: json.num(ortho, "height", 1080.0).to_f32(), general }
     for o in list(file, "objects") {
-        find_scripts(json.int(o, "id", -1), "", o, mut s.scripts)
+        find_scripts(json.int(o, "id", -1), "", o, mut s.scripts, mut s.tracks)
         if json.has(o, "sound") && !json.at(o, "sound").is_null() { s.sounds.push(sound(o)); continue }
         let odd = false
         for k in ["light", "model"] { if !json.at(o, k).is_null() { odd = true; warnings.push("${json.text(o, "name", "?")}: $k objects are not drawn") } }
@@ -231,17 +232,18 @@ pub fn Scene.load(v: Vfs, mut warnings: Vec<str>) -> Scene needs { std.sys.Fs } 
     s
 }
 
-/// Every `{"script": ..}` value under an object, with its path.
-priv fn find_scripts(layer: i64, path: str, v: std.json.Value, mut out: Vec<Script>) {
+/// Every `{"script": ..}` or `{"animation": ..}` value under an object, with its path.
+priv fn find_scripts(layer: i64, path: str, v: std.json.Value, mut out: Vec<Script>, mut tracks: Vec<Track>) {
     match v {
         .Object { keys, values } => {
             if v.get_view("script") is .Some(.Str(source)) {
                 out.push(Script { layer, field: path.clone(), source: source.clone(), props: json.at(v, "scriptproperties") })
-                return
             }
-            for i in 0..keys.len() { find_scripts(layer, if path.is_empty() { keys[i].clone() } else { "$path.${keys[i]}" }, values[i], mut out) }
+            if Track.read(layer, path, v) is .Some(t) { tracks.push(t); return }
+            if v.get_view("script") is .Some(_) { return }
+            for i in 0..keys.len() { find_scripts(layer, if path.is_empty() { keys[i].clone() } else { "$path.${keys[i]}" }, values[i], mut out, mut tracks) }
         }
-        .List(items) => { for i in 0..items.len() { find_scripts(layer, "$path[$i]", items[i], mut out) } }
+        .List(items) => { for i in 0..items.len() { find_scripts(layer, "$path[$i]", items[i], mut out, mut tracks) } }
         _ => {}
     }
 }
@@ -273,6 +275,10 @@ pub fn Layer.read(v: Vfs, o: std.json.Value, mut warnings: Vec<str>) -> Layer ne
         let path = json.text(model, "material", "")
         if path.is_empty() { fail Error { msg: "model has no material" } }
         let material = Material.load(v, path)?
+        // One model can serve many layers, each with a picture of its own.
+        material.override(json.at(o, "instance"))
+        // Such a composition starts out empty, not as a copy of what is behind it.
+        if json.at(o, "copybackground") == .Bool(false) && material.shader == "composelayer" { material.combos.insert("CLEARALPHA", 1) }
         // The layer's colour blend mode blends it with what is behind it (it reads the frame).
         let mode = json.int(o, "colorBlendMode", 0)
         if mode != 0 { material.combos.insert("BLENDMODE", mode) }

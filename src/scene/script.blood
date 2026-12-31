@@ -264,9 +264,13 @@ test "scripts run, read their settings and report changes" {
             begin(mut e, h, 0, "text", "export var p = createScriptProperties().addText({ name: 'd', value: ':' }).finish();\nexport function update(v) { return 'a' + p.d + 'b'; }", "x")
             begin(mut e, h, 1, "scale", "export function update(v) { return v.multiply(2); }", "1 2 3")
             begin(mut e, h, 2, "alpha", "export function init() { thisScene.bloomstrength = 3; thisLayer.origin = new Vec3(1, 2, 3); }\nexport function update() { throw new Error('boom'); }", "1")
-            assert e.values.len() == 3 && e.scene.len() == 1 && e.fields.len() == 1
+            begin(mut e, h, 3, "scale", "export function update(v) { return v.x * 0.5; }", "1 2 3")
+            begin(mut e, h, 4, "origin", "export function update(v) { return { x: 4, y: v.y }; }", "1 2 3")
+            begin(mut e, h, 5, "visible", "export function update(v) { return thisObject.name; }", "")
+            assert e.values.len() == 6 && e.scene.len() == 1 && e.fields.len() == 1
             let f = h.frame("{\"time\":1,\"dt\":0.03,\"tod\":0.5,\"screen\":[1920,1080],\"canvas\":[1920,1080],\"cursor\":[0,0],\"cursorWorld\":[0,0],\"down\":false,\"left\":[1],\"right\":[0]}") ?? { assert false; return }
-            assert f.values.len() == 2 && f.values[0].1 == .Str("a-b") && f.values[1].1 == .Str("2 4 6")
+            assert f.values.len() == 5 && f.values[0].1 == .Str("a-b") && f.values[1].1 == .Str("2 4 6")
+            assert f.values[2].1 == .Str("0.5 0.5 0.5") && f.values[3].1 == .Str("4 2") && f.values[4].1 == .Bool(true)
             assert h.log().any({ l => l.contains("boom") }) && h.animated()
             h.close()
         }

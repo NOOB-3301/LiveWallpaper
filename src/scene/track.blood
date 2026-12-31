@@ -1,0 +1,84 @@
+/// Keyframes on a layer's values: `{"animation": {"c0": [keys], "options": ..}, "value": ..}`.
+namespace pf.scene
+
+@derive(Copy)
+priv struct Key { frame: f32, value: f32, eases_in: bool, eases_out: bool }
+
+pub struct Track {
+    layer: i64
+    field: str
+    /// The value without the animation; a relative one is added to it.
+    base: Vec<f32>
+    relative: bool
+    mode: str
+    /// The way from the last key leads back to the first.
+    wraps: bool
+    fps: f32
+    length: f32
+    priv curves: Vec<Vec<Key>>
+    /// It has reached its end and stays there.
+    over: bool = false
+}
+
+pub fn Track.read(layer: i64, field: str, v: std.json.Value) -> Option<Track> {
+    let a = json.at(v, "animation")
+    if !a.is_object() { return .None }
+    let o = json.at(a, "options")
+    let curves: Vec<Vec<Key>> = []
+    for c in 0..4 {
+        let keys = [Key { frame: json.num(k, "frame", 0.0).to_f32(), value: json.num(k, "value", 0.0).to_f32(), eases_in: json.flag(json.at(k, "back"), "enabled"), eases_out: json.flag(json.at(k, "front"), "enabled") } for k in list(a, "c$c")]
+        if keys.is_empty() { break }
+        curves.push(keys)
+    }
+    let (fps, length) = (json.num(o, "fps", 30.0).to_f32(), json.num(o, "length", 0.0).to_f32())
+    if curves.is_empty() || fps <= 0.0 || length <= 0.0 { return .None }
+    .Some(Track { layer, field: field.clone(), base: json.floats(json.at(v, "value")), relative: json.flag(a, "relative"), mode: json.text(o, "mode", "loop"), wraps: json.flag(o, "wraploop"), fps, length, curves })
+}
+
+/// What the value is `time` seconds in, as a scene file would write it.
+pub fn Track.at(t: Track, time: f32) -> std.json.Value {
+    let f = time * t.fps
+    f = match t.mode {
+        "single" => std.f32.min(f, t.length)
+        "mirror" => { let g = f - std.f32.floor(f / (2.0 * t.length)) * 2.0 * t.length; if g > t.length { 2.0 * t.length - g } else { g } }
+        _ => f - std.f32.floor(f / t.length) * t.length
+    }
+    let out = ""
+    for i in 0..t.curves.len() {
+        let x = along(t.curves[i], f, if t.wraps && t.mode == "loop" { .Some(t.length) } else { .None })
+        if t.relative { x += t.base.get(i) ?? 0.0 }
+        out = if i == 0 { "$x" } else { "$out $x" }
+    }
+    if t.curves.len() == 1 { std.json.Value.from_f64((std.num.parse_f64(out) ?? 0.0)) } else { .Str(out) }
+}
+
+priv fn along(keys: Vec<Key>, f: f32, wraps: Option<f32>) -> f32 {
+    let (first, last) = (keys[0], keys[keys.len() - 1])
+    if f < first.frame || f >= last.frame {
+        let .Some(length) = wraps else { return if f < first.frame { first.value } else { last.value } }
+        return between(last, Key { frame: first.frame + length, ..first }, if f < first.frame { f + length } else { f })
+    }
+    let i: u64 = 0
+    while keys[i + 1].frame <= f { i += 1 }
+    between(keys[i], keys[i + 1], f)
+}
+
+// shortcut: the curve handles only say whether an end is soft; draw the real curve if a scene's
+// movement looks wrong next to Wallpaper Engine.
+priv fn between(a: Key, b: Key, f: f32) -> f32 {
+    let x = (f - a.frame) / std.f32.max(b.frame - a.frame, 0.001)
+    let y = match (a.eases_out, b.eases_in) { (true, true) => x * x * (3.0 - 2.0 * x), (true, false) => x * x, (false, true) => x * (2.0 - x), _ => x }
+    a.value + (b.value - a.value) * y
+}
+
+test "keyframes" {
+    let v = std.json.Value.parse(r#"{"animation":{"c0":[{"frame":0,"value":1},{"frame":60,"value":1},{"frame":90,"value":0}],"options":{"fps":30,"length":90,"mode":"single","wraploop":null}},"value":1}"#) ?? .Null
+    let .Some(t) = Track.read(1, "alpha", v) else { assert false; return }
+    assert json.first(t.at(0.0), 9.0) == 1.0 && json.first(t.at(2.5), 9.0) == 0.5 && json.first(t.at(3.0), 9.0) == 0.0 && json.first(t.at(99.0), 9.0) == 0.0
+    let w = std.json.Value.parse(r#"{"animation":{"relative":true,"c0":[{"frame":10,"value":0},{"frame":20,"value":10}],"c1":[{"frame":0,"value":2}],"options":{"fps":10,"length":30,"mode":"loop","wraploop":true}},"value":"100 200 0"}"#) ?? .Null
+    let .Some(m) = Track.read(1, "origin", w) else { assert false; return }
+    assert json.floats(m.at(1.5)) == [105.0, 202.0] && json.floats(m.at(4.5)) == [105.0, 202.0]
+    // From the last key at 20 round the end to the first at 10.
+    assert json.floats(m.at(3.0)) == [105.0, 202.0] && json.floats(m.at(2.0)) == [110.0, 202.0]
+    assert Track.read(1, "alpha", std.json.Value.parse(r#"{"value":1}"#) ?? .Null) is .None
+}

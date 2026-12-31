@@ -174,9 +174,19 @@ priv fn Gpu.texture(g: Gpu, desc: pf.mac.Id) -> pf.mac.Id needs { Metal } fails 
     t
 }
 
-/// Uploads one image. With `color`, a one- or two-channel texture reads as grey (and alpha): that
-/// is what such a file holds when it is drawn as a picture. Masks and flow maps stay raw.
-pub fn Gpu.upload(g: Gpu, t: pf.scene.tex.Tex, image: u64, color: bool) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+/// How a one- or two-channel texture reads.
+@derive(Copy, Eq)
+pub enum Reads {
+    /// Masks and flow maps stay as they are.
+    Raw
+    /// Grey, and alpha if there is a second channel: a picture.
+    Grey
+    /// The same, but a single channel is the alpha of white: a particle.
+    Sprite
+}
+
+/// Uploads one image.
+pub fn Gpu.upload(g: Gpu, t: pf.scene.tex.Tex, image: u64, reads: Reads) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
     let .Some(mips) = t.images.get_view(image) else { fail bad("no such texture image") }
     let (w, h) = (std.num.max(mips[0].w, 1), std.num.max(mips[0].h, 1))
     let format = match t.format { .Rgba8 => RGBA8, .Rg8 => RG8, .R8 => R8, .Bc1 => 130, .Bc2 => 132, .Bc3 => 134 }
@@ -185,7 +195,9 @@ pub fn Gpu.upload(g: Gpu, t: pf.scene.tex.Tex, image: u64, color: bool) -> pf.ma
     while levels < mips.len() && mips[levels].w == std.num.max(w >> levels, 1) && mips[levels].h == std.num.max(h >> levels, 1) { levels += 1 }
     let d = describe(format, w, h, 1)
     Metal.set_mips(d, levels)
-    if color && (t.format is .R8 | .Rg8) { Metal.set_swizzle(d, Swizzle { r: 2, g: 2, b: 2, a: if t.format is .R8 { 1 } else { 3 } }) }
+    if !(reads is .Raw) && t.format is .Rg8 { Metal.set_swizzle(d, Swizzle { r: 2, g: 2, b: 2, a: 3 }) }
+    if reads is .Grey && t.format is .R8 { Metal.set_swizzle(d, Swizzle { r: 2, g: 2, b: 2, a: 1 }) }
+    if reads is .Sprite && t.format is .R8 { Metal.set_swizzle(d, Swizzle { r: 1, g: 1, b: 1, a: 2 }) }
     let out = g.texture(d)?
     for i in 0..levels {
         let (mw, mh) = (std.num.max(mips[i].w, 1), std.num.max(mips[i].h, 1))

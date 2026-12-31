@@ -54,11 +54,19 @@ pub fn parse(d: [u8]) -> Puppet fails { pf.scene.Error } {
     let p = Puppet {}
     let r = pf.scene.Reader {}
     if !chunk_at(d, 0, "MDLV") { fail bad("not a mesh") }
-    let _ = r.bytes(d, 8 + 12)?
+    let _ = r.bytes(d, 8 + 1)?
+    let flags = r.u32(d)?
+    let _ = r.bytes(d, 7)?
     if r.bytes(d, 1)?[0] != 0 { fail bad("mesh header is not understood") }
     let _ = name(d, mut r)?
-    let _ = r.bytes(d, 28)?
-    let flags = r.u32(d)?
+    let _ = r.u32(d)?
+    // Older files have the flags in the header only, and the size of the vertices comes next, which
+    // is never 0; newer ones have the mesh's extent here and then its own flags.
+    let old = pf.scene.Reader { pos: r.pos }
+    if old.u32(d)? == 0 {
+        let _ = r.bytes(d, 24)?
+        flags = r.u32(d)?
+    }
     let skin = flags & (BONES | WEIGHTS)
     if (flags & ~(POSITION | NORMAL | TANGENT | UV | POSITION4 | BONES | WEIGHTS)) != 0 || (flags & (POSITION | POSITION4)) == 0 || (skin != 0 && skin != (BONES | WEIGHTS)) { fail bad("vertex attributes $flags are not understood") }
     let stride: u64 = (if has(flags, POSITION4) { 16 } else { 12 }) + (if has(flags, NORMAL) { 12 } else { 0 }) + (if has(flags, TANGENT) { 16 } else { 0 }) + (if has(flags, UV) { 8 } else { 0 }) + (if skin != 0 { 32 } else { 0 })
@@ -112,16 +120,16 @@ pub fn parse(d: [u8]) -> Puppet fails { pf.scene.Error } {
     let bones = r.u32(d)?.to_u64()
     if bones > 4096 { fail bad("too many bones") }
     if most >= bones { fail bad("a vertex follows a bone that does not exist") }
-    let _ = r.bytes(d, 1)?
     for i in 0..bones {
+        // Its name, mostly empty.
+        let _ = name(d, mut r)?
         let _ = r.u32(d)?
         let parent = r.u32(d)?
         if parent != std.u32.MAX && parent >= i { fail bad("bone $i has a later parent") }
         if r.u32(d)? != 64 { fail bad("bone $i has an unknown matrix size") }
         p.bones.push(Bone { parent: if parent == std.u32.MAX { i } else { parent.to_u64() }, local: matrix(d, mut r)? })
-        // Editor notes, or nothing; a NUL ends them and another follows.
+        // Editor notes, or nothing.
         let _ = name(d, mut r)?
-        if r.bytes(d, 1)?[0] != 0 { fail bad("bone $i is followed by unknown data") }
     }
     if chunk_at(d, next, "MDAT") {
         r.pos = next

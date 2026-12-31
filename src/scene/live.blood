@@ -24,6 +24,13 @@ priv fn effect_field(field: str) -> Option<EffectField> {
     .Some(f)
 }
 
+/// `animationlayers[2].rate` is the rate of a puppet's animation 2.
+priv fn move_field(field: str) -> Option<(u64, str)> {
+    if !field.starts_with("animationlayers[") { return .None }
+    let end = field.find("].") ?? { return .None }
+    .Some((std.num.parse_u64(field[16..end]) ?? { return .None }, field[end + 2..].clone()))
+}
+
 /// A vector as the "x y z" that scripts parse.
 priv fn triple(v: std.json.Value) -> str {
     let f = json.floats(v)
@@ -61,7 +68,7 @@ fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys
     w.field_f32("dt", now.dt)
     w.field_f32("tod", seconds_today() / 86400.0)
     w.field("screen", [size[0], size[1]].to_vec())
-    w.field("canvas", [size[0], size[1]].to_vec())
+    w.field("canvas", [e.scene.width, e.scene.height].to_vec())
     w.field("cursor", [now.pointer[0] * size[0], now.pointer[1] * size[1]].to_vec())
     // In scene units, y up, through the view the frame is drawn with.
     w.field("cursorWorld", [v[0] + now.pointer[0] * (v[1] - v[0]), e.scene.height - (v[2] + now.pointer[1] * (v[3] - v[2]))].to_vec())
@@ -75,11 +82,33 @@ fn Engine.run_scripts(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys
         for m in e.images[e.drawn[i].image].movie { w.key("${e.scene.layers[i].id}"); w.begin_array(); w.f64(m.time); w.bool(m.playing); w.end_array() }
     }
     w.end_object()
+    // A script on a value with keyframes gets what they make of it.
+    w.key("animated")
+    w.begin_object()
+    for t in e.scene.tracks {
+        if (e.scene.scripts.find_index { s => s.layer == t.layer && s.field == t.field }) is .Some(id) { w.key("$id"); w.value(t.at(now.time)) }
+    }
+    w.end_object()
     w.end_object()
     match try { host.frame(w.finish())? } {
         .Ok(events) => { for l in host.log() { if e.warnings.len() < 256 { e.warnings.push(l.clone()) } }; e.obey(events) }
         .Err(x) => { e.warnings.push("${x.msg}; scripts stopped"); e.stop_scripts() }
     }
+}
+
+/// Moves on every value that has keyframes. A recorded loop starts after an opening that plays once.
+fn Engine.run_tracks(mut e: Engine, now: Input) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
+    let c = Changes {}
+    for i in 0..e.scene.tracks.len() {
+        if e.scene.tracks[i].over { continue }
+        let once = e.scene.tracks[i].mode == "single"
+        let end = e.scene.tracks[i].length / e.scene.tracks[i].fps
+        let v = e.scene.tracks[i].at(if once && now.recording { end } else { now.time })
+        if once && (now.recording || now.time >= end) { e.scene.tracks[i].over = true }
+        let (layer, field) = (e.scene.tracks[i].layer, e.scene.tracks[i].field.clone())
+        e.set(layer, field, v, mut c)
+    }
+    e.apply(c)
 }
 
 fn Engine.stop_scripts(mut e: Engine) needs { pf.mac.Objc } { if std.mem.replace(mut e.host, .None) is .Some(h) { h.close() } }
@@ -138,6 +167,11 @@ priv fn Engine.field(e: Engine, i: u64, field: str) -> Option<std.json.Value> {
         "visible" => .Some(.Bool(l.visible.truthy(e.props)))
         "text" | "text.value" => match l.content { .Text(t) => .Some(.Str(t.value.clone())), _ => .None }
         _ => {
+            if move_field(field) is .Some((n, key)) {
+                let .Puppet { puppet: p, .. } = l.content else { return .None }
+                let m = p.moves.get_view(n)?
+                return match key { "visible" => .Some(.Bool(m.visible.truthy(e.props))), "rate" => .Some(m.rate.get(e.props)), "blend" => .Some(m.blend.get(e.props)), _ => .None }
+            }
             if effect_field(field) is .Some(f) {
                 if f.effect >= l.effects.len() { return .None }
                 if f.key.is_empty() { return .Some(.Bool(l.effects[f.effect].visible.truthy(e.props))) }
@@ -168,6 +202,11 @@ priv fn Engine.obey(mut e: Engine, events: script.Events) needs { std.sys.Fs, pf
     // Layers come before fields: a script usually places the ones it just made.
     if !events.created.is_empty() || !events.moves.is_empty() { e.restructure(events); c.rebuild = true }
     for f in events.fields { e.set(f.0, f.1, f.2, mut c) }
+    e.apply(c)
+}
+
+/// Prepares what the changes touched.
+priv fn Engine.apply(mut e: Engine, c: Changes) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     if c.rebuild { e.rebuild(); return }
     if c.place { e.settle(); for i in 0..e.drawn.len() { if e.drawn[i].spot is .Some(_) { e.drawn[i].spot = e.place(i, e.drawn[i].image) } } }
     if c.text { e.rewrite() }
@@ -219,6 +258,19 @@ priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut
             if t.value != s { e.scene.layers[i].content = .Text(TextLayer { value: s, ..t.clone() }); c.text = true }
         }
         _ => {
+            if move_field(field) is .Some((n, key)) {
+                let .Puppet { material, puppet: p } = e.scene.layers[i].content else { return }
+                let moves = p.moves.clone()
+                if n >= moves.len() { return }
+                let news = match key {
+                    "visible" => change(mut moves[n].visible, .Bool(json.truthy(v)), e.props)
+                    "rate" => change(mut moves[n].rate, v, e.props)
+                    "blend" => change(mut moves[n].blend, v, e.props)
+                    _ => false
+                }
+                if news { e.scene.layers[i].content = .Puppet { material: material.clone(), puppet: PuppetLayer { model: p.model.clone(), moves } }; c.rebuild = true }
+                return
+            }
             if !field.starts_with("instanceoverride.") { return }
             let .Particles(p) = e.scene.layers[i].content else { return }
             let o = std.json.object()
@@ -283,5 +335,6 @@ priv fn Engine.asset(e: Engine, path: str, workshop: str) -> str needs { std.sys
 test "script paths into effects" {
     assert effect_field("effects[0].visible") is .Some(a) && a.effect == 0 && a.key.is_empty()
     assert effect_field("effects[1].passes[2].constantshadervalues.alpha") is .Some(b) && b.effect == 1 && b.pass == 2 && b.key == "alpha"
+    assert move_field("animationlayers[2].rate") == .Some((2, "rate")) && move_field("origin") is .None
     assert effect_field("effects[1].passes[0].combos.X") is .None && effect_field("origin") is .None
 }
