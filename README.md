@@ -11,6 +11,10 @@
 
 **Wallpaper Engine doesn't run on macOS. PaperFlow plays its scene and video wallpapers natively on your Mac, for free.**
 
+[![PaperFlow trailer: a flatlined desktop comes alive, then version 8 in Blood is compared with version 7 in Rust](assets/trailer/paperflow-trailer.gif)](assets/trailer/paperflow-trailer.mp4)
+
+<sub>[Watch it with sound](assets/trailer/paperflow-trailer.mp4) (35 s). The trailer is a [Blood program](assets/trailer/paperflow.blood) too, rendered with [Bloodshot](https://github.com/anomalyco/bloodshot). Where the numbers come from: [benchmark](docs/BENCHMARK.md).</sub>
+
 PaperFlow is a free, open-source (MIT) live wallpaper app for Apple silicon. Download wallpapers from the **Steam Workshop** with your own Steam account, or drop in your own videos. Set them on the desktop and the lock screen (macOS 26+), and rotate through a playlist on a timer. Scenes are drawn by our own Metal renderer that sleeps when nothing is moving, so it stays light on battery.
 
 [Website](https://paperflowmac.vercel.app/) · [Download](https://github.com/NOOB-3301/LiveWallpaper/releases/latest) · [Wallpaper Engine on Mac](https://paperflowmac.vercel.app/wallpaper-engine-on-mac) · [Live lock screen](https://paperflowmac.vercel.app/live-lock-screen) · [Video vs scene](https://paperflowmac.vercel.app/animated-wallpaper-vs-video) · [FAQ](#faq) · [Architecture](ARCHITECTURE.md)
@@ -26,10 +30,10 @@ Measured on an Apple silicon MacBook, macOS 26, with the background service on i
 | | Processor (of one core) | Memory |
 |---|---|---|
 | A video wallpaper playing | about 0% | about 50 MB |
-| A scene wallpaper playing | about 7% | about 115 MB |
+| A scene wallpaper playing, 30 fps (renderer only) | 7 to 21% | 150 to 480 MB |
 | Settings window open, idle | about 0.1% | about 110 MB |
 
-Drawing the same four scenes, version 8 takes 12 to 19% less processor time than version 7, which was written in Rust. The installed app is about 5 MB instead of 24 MB.
+Playing the same eight scenes, version 8 takes over 20% less processor time than version 7, whose renderer was written in Rust. The app is 5.2 MB instead of 25.3 MB. Memory is about the same, and GPU time per frame is not lower. [Full results](docs/BENCHMARK.md).
 
 ## Features
 
