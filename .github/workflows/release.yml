@@ -69,14 +69,20 @@ jobs:
           PaperFlow is now written in [Blood](https://blood-lang.org): the scene renderer, the background service
           and the settings window. Your library, playlists and settings carry over.
 
-          - Much smaller: the app is about 5 MB installed, was 24 MB.
-          - Scenes need less processor time than in 7.1.
+          - Much smaller: the app is 5.2 MB installed, was 25.3 MB.
+          - Scenes take over 20% less processor time than in 7.1 (average of eight scenes). Memory is about the same and
+            GPU time per frame is not lower: [benchmark](https://github.com/NOOB-3301/LiveWallpaper/blob/production/docs/BENCHMARK.md).
+          - Several scenes that were drawn wrongly now look like their Workshop previews.
           - New settings window. Reorder playlists with the arrows; names and Steam Guard codes are asked in dialogs.
           - The library shows still pictures instead of a live preview; Preview opens a larger view.
 
           Ad-hoc signed, not notarized. On first launch macOS will say it cannot verify the app:
           open System Settings > Privacy & Security, scroll down and press "Open Anyway" once, or run
           `xattr -dr com.apple.quarantine /Applications/PaperFlow.app` in Terminal. Details are in the README.
+
+          **Known issue:** after an update, macOS can refuse to start the wallpaper service at login. If your
+          wallpaper is missing after you log in, open PaperFlow. If it keeps happening, quit PaperFlow and open it again
+          (it can take two tries).
 
           Verify the download with the `.sha256` file: `shasum -a 256 -c PaperFlow-__VERSION__.dmg.sha256`.
 
