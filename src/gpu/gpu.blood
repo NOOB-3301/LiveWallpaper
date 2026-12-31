@@ -221,56 +221,132 @@ pub fn Gpu.canvas(g: Gpu, format: u64, w: u64, h: u64) -> pf.mac.Id needs { Meta
 }
 
 pub fn Gpu.target(g: Gpu, w: u64, h: u64, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    g.texture(targets(w, h, samples))?
+}
+
+priv fn targets(w: u64, h: u64, samples: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } {
     let d = describe(TARGET, w, h, if samples > 1 { 4 } else { 5 })
     Metal.set_storage(d, 2)
     if samples > 1 { Metal.set_type(d, 4); Metal.set_samples(d, samples) }
-    g.texture(d)?
+    d
 }
 
 /// A render target the CPU can read back, for pictures and recordings.
 pub fn Gpu.readable(g: Gpu, w: u64, h: u64) -> pf.mac.Id needs { Metal, pf.mac.Objc } fails { pf.scene.Error } { g.texture(describe(TARGET, w, h, 5))? }
 
 /// Intermediate render targets, kept between frames: making a texture costs far more than a draw.
-/// One that no frame asked for in a while is let go.
+/// They lie in one heap, where a target may take the place of others that are no longer needed in the
+/// same frame. The first frame finds out how big the heap must be and does without it.
 pub fn Pool.new() -> Pool { Pool {} }
 
-pub struct Pool { priv free: Vec<Spare> = [], priv frame: u64 = 0 }
+pub struct Pool {
+    priv heap: Option<pf.mac.Id> = .None
+    priv size: u64 = 0
+    /// Textures made in the heap so far; many share bytes.
+    priv made: Vec<Spot> = []
+    /// Targets handed out, in the heap or, while it is too small, only as if.
+    priv busy: Vec<Spot> = []
+    /// The most bytes a frame needed lately, and how long that has been watched.
+    priv high: u64 = 0
+    priv frames: u64 = 0
+}
 
 @derive(Copy)
-priv struct Spare { t: pf.mac.Id, w: u64, h: u64, seen: u64 }
+priv struct Spot { t: pf.mac.Id, w: u64, h: u64, at: u64, bytes: u64, own: bool }
 
 /// A target from the pool; hand it back with `give` once its last use is encoded.
 @derive(Copy)
 pub struct Target { t: pf.mac.Id, w: u64, h: u64 }
 
-const KEEP_FRAMES: u64 = 120
+/// After this many frames a heap that has become too big is made again.
+const WATCH: u64 = 240
 
 pub fn Pool.take(mut p: Pool, g: Gpu, w: u64, h: u64) -> Target needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
     let (w, h) = (std.num.max(w, 1), std.num.max(h, 1))
-    if (p.free.find_index { s => s.w == w && s.h == h }) is .Some(i) {
-        let s = p.free[i]
-        let _ = try p.free.swap_remove(i)
-        return Target { t: s.t, w, h }
+    let need = match p.made.find_index({ s => s.w == w && s.h == h }) { .Some(i) => Need { bytes: p.made[i].bytes, step: PAGE }, .None => Metal.need(g.device, targets(w, h, 1)) }
+    let at = room([(s.at, s.bytes) for s in p.busy], need.bytes, std.num.max(need.step, PAGE))
+    p.high = std.num.max(p.high, at + need.bytes)
+    if p.heap is .Some(heap) && at + need.bytes <= p.size {
+        let spot = match p.made.find_index({ s => s.w == w && s.h == h && s.at == at }) {
+            .Some(i) => p.made[i]
+            .None => {
+                let .Some(t) = Metal.texture_at(heap, targets(w, h, 1), at) else { fail bad("out of texture memory") }
+                let s = Spot { t, w, h, at, bytes: need.bytes, own: false }
+                p.made.push(s)
+                s
+            }
+        }
+        p.busy.push(spot)
+        return Target { t: spot.t, w, h }
     }
+    let t = g.target(w, h, 1)?
+    p.busy.push(Spot { t, w, h, at, bytes: need.bytes, own: true })
+    Target { t, w, h }
+}
+
+/// A target that outlives the frame, so it stays out of the heap.
+pub fn Pool.take_lasting(p: Pool, g: Gpu, w: u64, h: u64) -> Target needs { Metal, pf.mac.Objc } fails { pf.scene.Error } {
+    let (w, h) = (std.num.max(w, 1), std.num.max(h, 1))
     Target { t: g.target(w, h, 1)?, w, h }
 }
 
-pub fn Pool.give(mut p: Pool, t: Target) { p.free.push(Spare { t: t.t, w: t.w, h: t.h, seen: p.frame }) }
+/// The command buffer holds on to a target that is released here.
+pub fn Pool.give(mut p: Pool, t: Target) needs { pf.mac.Objc } {
+    let own = true
+    if p.busy.find_index({ s => s.t == t.t }) is .Some(i) { own = p.busy[i].own; let _ = try p.busy.swap_remove(i) }
+    if own { pf.mac.Objc.release(t.t) }
+}
 
-pub fn Pool.end_frame(mut p: Pool) needs { pf.mac.Objc } {
-    p.frame += 1
-    let i: u64 = 0
-    while i < p.free.len() {
-        if p.free[i].seen + KEEP_FRAMES < p.frame {
-            pf.mac.Objc.release(p.free[i].t)
-            let _ = try p.free.swap_remove(i)
-        } else { i += 1 }
+const PAGE: u64 = 16_384
+
+/// The lowest place with `bytes` free between the taken ranges.
+priv fn room(taken: Vec<(u64, u64)>, bytes: u64, step: u64) -> u64 {
+    let at: u64 = 0
+    loop {
+        let next = at
+        for t in taken { if t.0 < next + bytes && next < t.0 + t.1 { next = (t.0 + t.1 + step - 1) / step * step } }
+        if next == at { return at }
+        at = next
     }
 }
 
+pub fn Pool.end_frame(mut p: Pool, g: Gpu) needs { Metal, pf.mac.Objc } {
+    p.frames += 1
+    if p.high <= p.size && p.frames < WATCH { return }
+    if p.high > p.size || p.high < p.size / 4 * 3 {
+        let high = p.high
+        p.clear()
+        let d = pf.mac.Objc.make(pf.mac.class(c"MTLHeapDescriptor"))
+        Metal.set_bytes(d, high)
+        // Private memory, places of our choice, and Metal keeps the order of passes that share bytes.
+        Metal.set_storage(d, 2)
+        Metal.set_heap_type(d, 1)
+        Metal.set_tracking(d, 2)
+        p.heap = Metal.new_heap(g.device, d)
+        pf.mac.Objc.release(d)
+        p.size = high
+    }
+    p.high = 0
+    p.frames = 0
+}
+
 pub fn Pool.clear(mut p: Pool) needs { pf.mac.Objc } {
-    for s in p.free { pf.mac.Objc.release(s.t) }
-    p.free = []
+    for s in p.made { pf.mac.Objc.release(s.t) }
+    for s in p.busy { if s.own { pf.mac.Objc.release(s.t) } }
+    if p.heap is .Some(h) { pf.mac.Objc.release(h) }
+    p.made = []
+    p.busy = []
+    p.heap = .None
+    p.size = 0
+    p.high = 0
+}
+
+test "targets share bytes only when their uses do not overlap" {
+    assert room([], 100, 16) == 0
+    assert room([(0, 100)], 50, 16) == 112
+    assert room([(112, 50), (0, 100)], 50, 16) == 176
+    // Into the gap when it is big enough.
+    assert room([(176, 50), (0, 100)], 64, 16) == 112 && room([(176, 50), (0, 100)], 65, 16) == 240
 }
 
 // Encoding.

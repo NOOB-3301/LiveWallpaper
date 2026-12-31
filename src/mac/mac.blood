@@ -15,6 +15,9 @@ pub fn Id.raw_value(o: Id) -> u64 { o.raw }
 @derive(Copy) @repr(C) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
 
 pub shareable extern service Objc {
+    /// Of the C library: a file as memory that the system can let go of and read again.
+    fn map(at: u64, bytes: u64, protection: i32, flags: i32, file: i32, from_: i64) -> u64 = "mmap"
+    fn unmap(at: u64, bytes: u64) -> i32 = "munmap"
     fn class_named(name: std.ffi.CStr) -> Option<Id> = "objc_getClass"
     fn retain(o: Id) -> Id = "objc_retain"
     fn release(o: Id) = "objc_release"

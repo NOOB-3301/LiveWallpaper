@@ -5,6 +5,8 @@ namespace pf.gpu
 @derive(Copy) @repr(C) pub struct Region { x: u64 = 0, y: u64 = 0, z: u64 = 0, w: u64, h: u64, d: u64 = 1 }
 @derive(Copy) @repr(C) pub struct Scissor { x: u64, y: u64, w: u64, h: u64 }
 @derive(Copy) @repr(C) pub struct Color { r: f64, g: f64, b: f64, a: f64 }
+/// Bytes of a texture in a heap, and what its place must be a multiple of.
+@derive(Copy) @repr(C) pub struct Need { bytes: u64, step: u64 }
 @derive(Copy) @repr(C) pub struct Swizzle { r: u8, g: u8, b: u8, a: u8 }
 
 pub shareable extern service Metal {
@@ -32,6 +34,14 @@ pub shareable extern service Metal {
     @objc("width") fn width(t: pf.mac.Id) -> u64;
     @objc("height") fn height(t: pf.mac.Id) -> u64;
     @objc("allocatedSize") fn allocated(t: pf.mac.Id) -> u64;
+
+    // Heaps.
+    @objc("heapTextureSizeAndAlignWithDescriptor:") fn need(d: pf.mac.Id, desc: pf.mac.Id) -> Need;
+    @objc("newHeapWithDescriptor:") fn new_heap(d: pf.mac.Id, desc: pf.mac.Id) -> Option<pf.mac.Id>;
+    @objc("setSize:") fn set_bytes(o: pf.mac.Id, v: u64);
+    @objc("setType:") fn set_heap_type(o: pf.mac.Id, v: i64);
+    @objc("setHazardTrackingMode:") fn set_tracking(o: pf.mac.Id, v: u64);
+    @objc("newTextureWithDescriptor:offset:") fn texture_at(heap: pf.mac.Id, desc: pf.mac.Id, at: u64) -> Option<pf.mac.Id>;
 
     // Samplers.
     @objc("setMinFilter:") fn set_min(o: pf.mac.Id, v: u64);

@@ -135,13 +135,35 @@ priv fn Hole.put(h: Hole, mut block: Vec<u32>, v: [f32]) {
 // What a rebuilt scene is made of.
 
 /// A texture and how it is read; several pictures make a sprite sheet. A movie lends its one picture.
-priv struct Image { key: str, pictures: Vec<pf.mac.Id>, res: [f32; 4], frames: Vec<tex.Frame>, seconds: f32, sampler: u64, movie: Vec<pf.mac.Movie> = [] }
+priv struct Image { key: str, pictures: Vec<pf.mac.Id>, res: [f32; 4], frames: Vec<tex.Frame>, seconds: f32, sampler: u64, movie: Vec<pf.mac.Movie> = [], reel: Vec<Reel> = [] }
 
-priv fn Image.frame(i: Image, time: f32) -> tex.Frame {
-    if i.seconds <= 0.0 { return i.frames[0] }
+/// The frames of a big sheet, one after another in a mapped file, which the system keeps in memory
+/// only while there is room; the one picture on the GPU is frame `shown`. At most one per image.
+@derive(Copy)
+priv struct Reel { at: u64, all: u64, shown: u64 = 0, w: u64, h: u64, row: u64, bytes: u64 }
+
+/// Sheets above this many bytes stay on disk.
+priv const REEL: u64 = 33_554_432
+
+priv fn Image.frame(i: Image, time: f32) -> tex.Frame { i.frames[i.turn(time)] }
+
+priv fn Image.turn(i: Image, time: f32) -> u64 {
+    if i.seconds <= 0.0 { return 0 }
     let t = time - std.f32.floor(time / i.seconds) * i.seconds
-    for f in i.frames { t -= f.seconds; if t < 0.0 { return f } }
-    i.frames[i.frames.len() - 1]
+    for n in 0..i.frames.len() { t -= i.frames[n].seconds; if t < 0.0 { return n } }
+    i.frames.len() - 1
+}
+
+/// Puts the frame of `time` on the GPU, which must be done with the one before.
+priv fn Image.wind(mut i: Image, time: f32) needs { pf.gpu.Metal } {
+    if i.reel.is_empty() { return }
+    let n = i.turn(time)
+    let to = i.pictures[0]
+    for r in mut i.reel {
+        if r.shown == n { return }
+        pf.gpu.Metal.write_raw(to, pf.gpu.Region { w: r.w, h: r.h }, 0, r.at + n * r.bytes, r.row)
+        r.shown = n
+    }
 }
 
 @derive(Copy)
@@ -160,7 +182,8 @@ priv struct Item { program: u64, pipeline: pf.mac.Id, vertex: Vec<Slot>, fragmen
 @derive(Copy)
 priv struct Step { item: u64, target: u64 }
 @derive(Copy)
-priv struct Buffer { name: u64, scale: f32 }
+/// With `feeds`, a pass reads what the previous frame left in it, as ripples do; it then stays in `last`.
+priv struct Buffer { name: u64, scale: f32, feeds: bool = false, last: Option<pf.gpu.Target> = .None }
 /// `effect` is its place among the layer's effects; the steps are that effect's passes.
 priv struct Chain { effect: u64, steps: Vec<Step>, buffers: Vec<Buffer> }
 
@@ -268,14 +291,24 @@ priv fn drop_image(mut i: Image) needs { std.sys.Fs, pf.mac.Objc, pf.mac.Av } {
     if i.movie.is_empty() { for p in i.pictures { pf.mac.Objc.release(p) } }
     for m in mut i.movie { m.close() }
     i.movie = []
+    for r in i.reel { let _ = pf.mac.Objc.unmap(r.at, r.all) }
+    i.reel = []
     i.pictures = []
+}
+
+/// Lets go of what effects remember of the last frame.
+priv fn forget(mut d: Drawn) needs { pf.mac.Objc } {
+    for c in mut d.chains { for b in mut c.buffers { if b.last is .Some(t) { pf.mac.Objc.release(t.t); b.last = .None } } }
 }
 
 priv fn drop_layer(mut d: Drawn) needs { pf.mac.Objc } { for r in d.rig { pf.mac.Objc.release(r.vertices); pf.mac.Objc.release(r.indices) }; d.rig = [] }
 
 /// Frees what the next frame can make again.
 pub fn Engine.trim(mut e: Engine) needs { pf.mac.Objc } {
-    for i in 0..e.drawn.len() { if e.drawn[i].kept is .Some(t) { pf.mac.Objc.release(t.t); e.drawn[i].kept = .None } }
+    for i in 0..e.drawn.len() {
+        if e.drawn[i].kept is .Some(t) { pf.mac.Objc.release(t.t); e.drawn[i].kept = .None }
+        forget(mut e.drawn[i])
+    }
     if e.msaa is .Some(t) { pf.mac.Objc.release(t.t); e.msaa = .None }
     e.pool.clear()
 }
@@ -321,6 +354,7 @@ pub fn Engine.rebuild(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Ob
         let kept = Drawn { id: 0, shown: false }
         if (old.find_index { d => d.id == e.scene.layers[i].id }) is .Some(o) { kept = std.mem.replace(mut old[o], Drawn { id: -2, shown: false }) }
         if kept.kept is .Some(t) { e.pool.give(t) }
+        forget(mut kept)
         let d = e.build(i)
         d.flock = std.mem.take(mut kept.flock)
         d.rig = std.mem.take(mut kept.rig)
@@ -328,7 +362,7 @@ pub fn Engine.rebuild(mut e: Engine) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Ob
         e.drawn.push(move d)
         if e.visible(i) { e.animate(i) }
     }
-    for i in 0..old.len() { drop_layer(mut old[i]) }
+    for i in 0..old.len() { drop_layer(mut old[i]); forget(mut old[i]) }
     e.sweep()
     let seen: Vec<str> = []
     for w in e.warnings { if !seen.contains(w) { seen.push(w.clone()) } }
@@ -525,8 +559,17 @@ priv fn Engine.quiet(e: Engine, item: u64) -> bool {
     !t.reads_frame && !t.moves && !(t.fragment.any { s => s.src is .Image(i) && !e.images[i].movie.is_empty() })
 }
 
+/// Whether a pass reads the buffer no later than the first one that writes it.
+priv fn feeds(passes: Vec<Pass>, name: str) -> bool {
+    for p in passes {
+        if p.binds.any({ b => b.name == name }) || p.material.textures.any({ t => t == name }) { return true }
+        if p.target == name { return false }
+    }
+    false
+}
+
 priv fn Engine.chain(mut e: Engine, x: Effect, effect: u64) -> Chain needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
-    let c = Chain { effect, steps: [], buffers: [Buffer { name: e.target_name(f.name), scale: std.f32.max(f.scale, 1.0) } for f in x.fbos] }
+    let c = Chain { effect, steps: [], buffers: [Buffer { name: e.target_name(f.name), scale: std.f32.max(f.scale, 1.0), feeds: feeds(x.passes, f.name) } for f in x.fbos] }
     for p in x.passes {
         let target = if p.target.is_empty() { NONE } else { e.target_name(p.target) }
         c.steps.push(Step { item: e.item(p.material, p.material.blend, 1, p.binds, true)?, target })
@@ -648,11 +691,43 @@ priv fn Engine.read_image(e: Engine, name: str, key: str, reads: pf.gpu.Reads) -
     }
     t.slim()
     let pictures: Vec<pf.mac.Id> = []
+    if reads is .Grey && t.is_reel() && t.images.fold(0u64, { n, c => n + c[0].data.len() }) > REEL {
+        if try { e.reel(t, key)? } is .Ok(i) { return i }
+    }
     // Each decoded picture goes as soon as the GPU has it: a sheet can be hundreds of megabytes.
     for i in 0..t.images.len() { pictures.push(e.gpu.upload(t, i, reads)?); t.images[i] = [] }
     let seconds: f32 = 0.0
     for f in t.frames { seconds += f.seconds }
     Image { key: key.clone(), pictures, res: [t.width.to_f32(), t.height.to_f32(), t.image_width.to_f32(), t.image_height.to_f32()], frames: t.frames.clone(), seconds, sampler: (if t.clamp { 0 } else { 1 }) + (if t.nearest { 2 } else { 0 }) }
+}
+
+/// An image that keeps only the frame it shows on the GPU.
+priv fn Engine.reel(e: Engine, t: tex.Tex, key: str) -> Image needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc } fails { Error } {
+    let (w, h) = (t.frames[0].wx.to_u64(), t.frames[0].hy.to_u64())
+    let bytes = t.format.bytes(w, h)
+    let all = bytes * t.frames.len()
+    let at = reel_file("${e.vfs.roots[0]}/.reel", t, all) ?? { fail Error { msg: "no room for the frames" } }
+    let first = tex.Tex { width: w, height: h, image_width: w, image_height: h, format: t.format, images: [[tex.Mip { w, h, data: t.cut(0) }]] }
+    let picture = e.gpu.upload(first, 0, .Grey) catch { x => { let _ = pf.mac.Objc.unmap(at, all); fail x } }
+    let frames: Vec<tex.Frame> = [tex.Frame { image: 0, x: 0.0, y: 0.0, ..f } for f in t.frames]
+    let seconds: f32 = 0.0
+    for f in frames { seconds += f.seconds }
+    let size = [w.to_f32(), h.to_f32(), w.to_f32(), h.to_f32()]
+    Image { key: key.clone(), pictures: [picture], res: size, frames, seconds, sampler: if t.nearest { 2 } else { 0 }, reel: [Reel { at, all, w, h, row: t.format.row_bytes(w), bytes }] }
+}
+
+/// Writes the frames to a new file and maps it. The name goes at once, and the file with its last
+/// user, whatever ends that.
+priv fn reel_file(path: str, t: tex.Tex, all: u64) -> Option<u64> needs { std.sys.Fs, pf.mac.Objc } {
+    let _ = try { std.sys.Fs.remove(path)? }
+    let file = std.sys.Fs.open(path, .ReadWriteCreateNew) catch { _ => { return .None } }
+    let _ = try { std.sys.Fs.remove(path)? }
+    let good = true
+    for n in 0..t.frames.len() { if good && (try { std.sys.Fs.write_all(file, t.cut(n))? }) is .Err(_) { good = false } }
+    // Read only and shared.
+    let at = if good { pf.mac.Objc.map(0, all, 1, 1, file.borrow().raw_fd(), 0) } else { std.u64.MAX }
+    std.sys.Fs.close_quiet(move file)
+    if at == std.u64.MAX { .None } else { .Some(at) }
 }
 
 /// The program for a shader with these combos, compiled on first use.
@@ -751,7 +826,7 @@ priv fn Engine.constants(e: Engine, m: Material, s: shader.StageInfo, vertex: bo
 }
 
 /// Takes over the constants of one effect pass, which leave everything else about its draw as it is.
-fn Engine.retune(mut e: Engine, i: u64, effect: u64, pass: u64) {
+fn Engine.retune(mut e: Engine, i: u64, effect: u64, pass: u64) needs { pf.mac.Objc } {
     if i >= e.drawn.len() { return }
     // An effect that is hidden or failed to load has no draws.
     let .Some(c) = e.drawn[i].chains.find_index({ c => c.effect == effect }) else { return }
@@ -850,6 +925,7 @@ pub fn Engine.step(mut e: Engine, now: Input, size: [f32; 2]) needs { std.sys.Fs
     e.run_tracks(now)
     e.run_scripts(now, size)
     for i in 0..e.images.len() {
+        e.images[i].wind(now.time)
         for m in mut e.images[i].movie {
             if now.recording { m.go(now.time.to_f64()) } else { m.advance(now.dt.to_f64()) }
             if m.show() is .Some(t) { e.images[i].pictures[0] = t }
@@ -934,7 +1010,7 @@ pub fn Engine.encode(mut e: Engine, cb: pf.mac.Id, target: pf.gpu.Target, now: I
         e.pool.give(into)
     }
     for i in 0..e.named.len() { if e.named[i] is .Some(t) { e.pool.give(t); e.named[i] = .None } }
-    e.pool.end_frame()
+    e.pool.end_frame(e.gpu)
     // Texts shown at another scale than they were drawn for are drawn again. The room is for texts
     // that swell with the music, usually from 0.8 to 1.2.
     e.text_scale = zoom
@@ -1027,7 +1103,8 @@ priv fn Engine.show(mut e: Engine, i: u64, name: u64, f: Shot, mut s: Stage) nee
     for c in e.drawn[i].chains { for p in c.steps { if e.items[p.item].reads_frame { reads = true } } }
     if reads { e.copy_frame(mut s)? }
     s.close()
-    let last = e.pool.take(e.gpu, w, h)?
+    let still = e.drawn[i].still
+    let last = if still { e.pool.take_lasting(e.gpu, w, h)? } else { e.pool.take(e.gpu, w, h)? }
     // Only where the layer can show, plus a margin for effects that sample a little way off. A kept
     // result needs all of it, as the view may change.
     let clip: [f32; 4] = if rigged || e.drawn[i].still { [0.0, 0.0, 1.0, 1.0] } else { shown(mvp, 1.25) }
@@ -1040,12 +1117,20 @@ priv fn Engine.show(mut e: Engine, i: u64, name: u64, f: Shot, mut s: Stage) nee
     for ci in 0..e.drawn[i].chains.len() {
         for bi in 0..e.drawn[i].chains[ci].buffers.len() {
             let b = e.drawn[i].chains[ci].buffers[bi]
-            let t = e.pool.take(e.gpu, std.f32.max(w.to_f32() / b.scale, 1.0).to_u64(), std.f32.max(h.to_f32() / b.scale, 1.0).to_u64())?
-            e.publish(b.name, t)
+            let (bw, bh) = (std.f32.max(w.to_f32() / b.scale, 1.0).to_u64(), std.f32.max(h.to_f32() / b.scale, 1.0).to_u64())
+            if !b.feeds { e.publish(b.name, e.pool.take(e.gpu, bw, bh)?); continue }
+            if b.last is .Some(t) && (t.w != bw || t.h != bh) { e.pool.give(t); b.last = .None }
+            if b.last is .None {
+                let t = e.pool.take_lasting(e.gpu, bw, bh)?
+                pf.gpu.Metal.end(pf.gpu.begin(s.cb, t.t, .None, .Some(CLEAR))?)
+                b.last = .Some(t)
+            }
+            e.drawn[i].chains[ci].buffers[bi].last = b.last
+            if b.last is .Some(t) { e.publish(b.name, t) }
         }
         for si in 0..e.drawn[i].chains[ci].steps.len() {
             let p = e.drawn[i].chains[ci].steps[si]
-            let out = if p.target == NONE { e.pool.take(e.gpu, w, h)? } else {
+            let out = if p.target == NONE { if still { e.pool.take_lasting(e.gpu, w, h)? } else { e.pool.take(e.gpu, w, h)? } } else {
                 let .Some(t) = e.named[p.target] else { fail Error { msg: "effect writes an unknown buffer" } }
                 t
             }
@@ -1056,8 +1141,8 @@ priv fn Engine.show(mut e: Engine, i: u64, name: u64, f: Shot, mut s: Stage) nee
             if p.target == NONE { e.pool.give(last); last = out }
         }
         for bi in 0..e.drawn[i].chains[ci].buffers.len() {
-            let n = e.drawn[i].chains[ci].buffers[bi].name
-            if e.named[n] is .Some(t) { e.pool.give(t); e.named[n] = .None }
+            let b = e.drawn[i].chains[ci].buffers[bi]
+            if e.named[b.name] is .Some(t) { if !b.feeds { e.pool.give(t) }; e.named[b.name] = .None }
         }
     }
     if aside { e.publish(name, last); return }
@@ -1074,12 +1159,12 @@ priv fn Engine.show(mut e: Engine, i: u64, name: u64, f: Shot, mut s: Stage) nee
         let enc = s.open()?
         picture(mut e.gpu, enc, last.t, 0, e.drawn[i].blend, e.samples, x.mvp, [0.0, 0.0, 1.0, 1.0], x.color, x.alpha)?
     }
-    if e.drawn[i].still { e.drawn[i].kept = .Some(last) } else { e.pool.give(last) }
+    if still { e.drawn[i].kept = .Some(last) } else { e.pool.give(last) }
 }
 
 priv const CLEAR: pf.gpu.Color = pf.gpu.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
 
-priv fn Engine.publish(mut e: Engine, name: u64, t: pf.gpu.Target) {
+priv fn Engine.publish(mut e: Engine, name: u64, t: pf.gpu.Target) needs { pf.mac.Objc } {
     if e.named[name] is .Some(old) { e.pool.give(old) }
     e.named[name] = .Some(t)
 }

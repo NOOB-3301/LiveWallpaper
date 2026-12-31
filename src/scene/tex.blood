@@ -99,6 +99,32 @@ pub fn Tex.slim(mut t: Tex) {
     t.format = .Bc1
 }
 
+/// Whether the frames can be read one at a time: all of one size, upright, on whole blocks, without
+/// smaller copies.
+pub fn Tex.is_reel(t: Tex) -> bool {
+    if t.frames.len() < 2 || t.images.any({ c => c.len() != 1 }) { return false }
+    let (w, h) = (t.frames[0].wx, t.frames[0].hy)
+    let step: u64 = if t.format.is_block() { 4 } else { 1 }
+    if w < 1.0 || h < 1.0 || !whole(w, step) || !whole(h, step) { return false }
+    t.frames.all { f => f.wx == w && f.hy == h && f.wy == 0.0 && f.hx == 0.0 && whole(f.x, step) && whole(f.y, step) && f.image < t.images.len() && (f.x + w).to_u64() <= t.images[f.image][0].w && (f.y + h).to_u64() <= t.images[f.image][0].h }
+}
+
+priv fn whole(v: f32, step: u64) -> bool { v >= 0.0 && v == std.f32.floor(v) && v.to_u64() % step == 0 }
+
+/// The pixels of one frame of a reel.
+pub fn Tex.cut(t: Tex, n: u64) -> Vec<u8> {
+    let f = t.frames[n]
+    let m = t.images[f.image][0]
+    let step: u64 = if t.format.is_block() { 4 } else { 1 }
+    let (row, all, left) = (t.format.row_bytes(f.wx.to_u64()), t.format.row_bytes(m.w), t.format.row_bytes(f.x.to_u64() + step) - t.format.row_bytes(step))
+    let out: Vec<u8> = Vec.with_capacity(row * (f.hy.to_u64() / step))
+    for y in 0..f.hy.to_u64() / step {
+        let at = (f.y.to_u64() / step + y) * all + left
+        for k in at..at + row { out.push(m.data[k]) }
+    }
+    out
+}
+
 /// Whether every texel of these BC3 blocks has full alpha.
 priv fn opaque(d: [u8]) -> bool {
     for b in 0..d.len() / 16 {
@@ -210,4 +236,19 @@ test "an opaque BC3 picture loses its alpha blocks, others stay" {
     let t = Tex { width: 12, height: 4, image_width: 12, image_height: 4, format: .Bc3, images: [[Mip { w: 12, h: 4, data: b }]] }
     t.slim()
     assert t.format is .Bc3 && t.images[0][0].data.len() == 48
+}
+
+priv fn quarter(x: f32, y: f32) -> Frame { Frame { image: 0, seconds: 0.1, x, y, wx: 4.0, wy: 0.0, hx: 0.0, hy: 4.0 } }
+
+test "a reel gives its frames one by one" {
+    // Two by two blocks, each filled with its number.
+    let data: Vec<u8> = []
+    for b in 0u64..4 { for _i in 0u64..8 { data.push(b.to_u8()) } }
+    let t = Tex { width: 8, height: 8, image_width: 8, image_height: 8, format: .Bc1, images: [[Mip { w: 8, h: 8, data }]], frames: [quarter(0.0, 0.0), quarter(4.0, 0.0), quarter(0.0, 4.0), quarter(4.0, 4.0)] }
+    assert t.is_reel()
+    for n in 0u64..4 { assert t.cut(n) == Vec.filled(8u64, n.to_u8()) }
+    t.frames[1] = quarter(2.0, 0.0)
+    assert !t.is_reel()
+    t.frames[1] = quarter(8.0, 0.0)
+    assert !t.is_reel()
 }
