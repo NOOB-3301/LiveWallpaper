@@ -1,16 +1,30 @@
-/// PaperFlow trailer. A flat line gets a pulse, becomes the waves of the app icon, then the wallpaper.
-/// To render: copy into `src/examples/flagship/` of a Bloodshot checkout (a252171), then
-/// `./scripts/bloodshot build paperflow && ./target/paperflow -o paperflow.mp4 --no-verify`
-/// (the verifier objects to the bars and tiles growing from nothing).
-/// Stage coordinates: 960 x 540 points. 120 BPM, so every shot starts on a two-second bar.
-namespace bloodshot.paperflow
+/// PaperFlow trailer: a cut-paper world. A dull wallpaper is clicked awake and becomes a pop-up book;
+/// the blue dot of the app icon is in every shot and ends up back in the icon.
+/// To render: copy to `src/examples/flagship/paper.blood` in a Bloodshot checkout (a252171), then
+/// `./scripts/bloodshot build paper && ./target/paper -o paperflow.mp4 --no-verify`
+/// (the verifier objects to paper popping up on purpose).
+/// Stage coordinates: 960 x 540 points. 120 BPM.
+namespace bloodshot.paper
 
-priv const INK: ui.Color = ui.Color.srgb(255u8, 52u8, 38u8, 1.0)
-priv const DIM: ui.Color = ui.Color.srgb(186u8, 36u8, 27u8, 1.0)
-priv const HOT: ui.Color = ui.Color.srgb(255u8, 170u8, 140u8, 1.0)
-priv const NIGHT: ui.Color = ui.Color.srgb(3u8, 1u8, 2u8, 1.0)
-priv const LEFT: f32 = 64.0
-priv const LAST: f32 = 35.0
+priv const LAST: f32 = 34.0
+priv const TAU: f32 = 6.2831853
+priv const CREAM: ui.Color = ui.Color.srgb(247u8, 235u8, 211u8, 1.0)
+priv const BLACK: ui.Color = ui.Color.srgb(22u8, 22u8, 30u8, 1.0)
+priv const DOT: ui.Color = ui.Color.srgb(38u8, 52u8, 240u8, 1.0)
+priv const RUST: ui.Color = ui.Color.srgb(190u8, 92u8, 44u8, 1.0)
+priv const BLOOD: ui.Color = ui.Color.srgb(214u8, 32u8, 52u8, 1.0)
+priv const MINT: ui.Color = ui.Color.srgb(150u8, 208u8, 188u8, 1.0)
+priv const SUN: ui.Color = ui.Color.srgb(250u8, 196u8, 74u8, 1.0)
+priv const SKYBLUE: ui.Color = ui.Color.srgb(142u8, 198u8, 226u8, 1.0)
+
+/// Day, sunset and night papers, back to front.
+priv const SKY: [ui.Color; 3] = [CREAM, ui.Color.srgb(250u8, 176u8, 112u8, 1.0), ui.Color.srgb(30u8, 32u8, 84u8, 1.0)]
+priv const FAR: [ui.Color; 3] = [ui.Color.srgb(246u8, 190u8, 150u8, 1.0), ui.Color.srgb(236u8, 120u8, 98u8, 1.0), ui.Color.srgb(58u8, 62u8, 138u8, 1.0)]
+priv const MIDDLE: [ui.Color; 3] = [ui.Color.srgb(236u8, 116u8, 88u8, 1.0), ui.Color.srgb(186u8, 62u8, 92u8, 1.0), ui.Color.srgb(44u8, 48u8, 112u8, 1.0)]
+priv const NEAR: [ui.Color; 3] = [ui.Color.srgb(66u8, 146u8, 124u8, 1.0), ui.Color.srgb(110u8, 44u8, 92u8, 1.0), ui.Color.srgb(30u8, 74u8, 104u8, 1.0)]
+priv const SEA1: [ui.Color; 3] = [ui.Color.srgb(104u8, 190u8, 206u8, 1.0), ui.Color.srgb(244u8, 142u8, 104u8, 1.0), ui.Color.srgb(48u8, 100u8, 150u8, 1.0)]
+priv const SEA2: [ui.Color; 3] = [ui.Color.srgb(44u8, 138u8, 172u8, 1.0), ui.Color.srgb(204u8, 84u8, 92u8, 1.0), ui.Color.srgb(32u8, 72u8, 124u8, 1.0)]
+priv const SEA3: [ui.Color; 3] = [ui.Color.srgb(20u8, 92u8, 134u8, 1.0), ui.Color.srgb(132u8, 48u8, 86u8, 1.0), ui.Color.srgb(20u8, 44u8, 90u8, 1.0)]
 
 /// Processor share of one core, Rust 7.1.0 then Blood: the mean of two runs (docs/BENCHMARK.md).
 priv const CPU: [(f32, f32); 8] = [(17.8, 14.4), (22.3, 20.4), (16.4, 11.2), (32.3, 20.6), (16.2, 12.1), (22.5, 16.3), (9.7, 7.5), (11.3, 9.0)]
@@ -19,291 +33,567 @@ priv const CRATES: u64 = 131
 
 pub struct Film { lines: Map<str, bloodshot.DisplayLine> }
 
+/// Where the wallpaper is drawn and what it is doing.
+@derive(Copy)
+priv struct World { r: ui.Rect, t: f32, live: f32, mood: f32, look: f32 }
+
 priv fn unit(t: f32, from: f32, over: f32) -> f32 { ui.clamp01((t - from) / over) }
+priv fn soft(u: f32) -> f32 { u * u * (3.0 - 2.0 * u) }
 priv fn out(u: f32) -> f32 { let k = 1.0 - u; 1.0 - k * k * k * k }
+/// A springy arrival: 0 before `from`, overshoots, settles on 1.
+priv fn pop(t: f32, from: f32) -> f32 { if t <= from { 0.0 } else { bloodshot.type_spring(t - from, 0.42, 0.55) } }
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
 priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
-priv fn fade(c: ui.Color, a: f32) -> ui.Color { bloodshot.mix_color(NIGHT, c, a) }
+priv fn wave(x: f32) -> f32 { std.f32.sin(x) }
 
-/// `text` rises out of its baseline at `from` and leaves at `to`.
-priv fn say(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, text: str, at: bloodshot.DisplaySpot, t: f32, from: f32, to: f32) {
-    if t <= from || t >= to + 0.5 { return }
-    let line = f.lines.get(text) ?? { return }
-    let rise = bloodshot.MaskedRise { since_s: t - from, exit_s: .Some(t - to), response_s: 0.36, out_response_s: 0.26 }
-    rise.draw(mut st, v, line, at)
+priv fn quad(mut st: bloodshot.Stage, a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, d: ui.canvas.Pt, ink: ui.Color) {
+    st.fill_quad_gradient([a, b, c, d], [ink, ink, ink, ink])
 }
 
-priv fn left(y: f32, ink: ui.Color) -> bloodshot.DisplaySpot { bloodshot.DisplaySpot { x: LEFT, y, align: 0.0, ink } }
-priv fn mid(y: f32, ink: ui.Color) -> bloodshot.DisplaySpot { bloodshot.DisplaySpot { x: 480.0, y, ink } }
-
-priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, radius: f32 = 0.0) {
-    if w <= 0.05 || h <= 0.05 { return }
-    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { fill: ink, radius })
+/// A rectangle turned about its centre.
+priv fn slab(mut st: bloodshot.Stage, cx: f32, cy: f32, w: f32, h: f32, turn: f32, ink: ui.Color) {
+    let (c, s) = (std.f32.cos(turn), std.f32.sin(turn))
+    let (ax, ay, bx, by) = (w * 0.5 * c, w * 0.5 * s, 0.0 - h * 0.5 * s, h * 0.5 * c)
+    quad(mut st, pt(cx - ax - bx, cy - ay - by), pt(cx + ax - bx, cy + ay - by), pt(cx + ax + bx, cy + ay + by), pt(cx - ax + bx, cy - ay + by), ink)
 }
 
-/// The swell shared by the line, the icon and the wallpaper.
-priv fn swell(x: f32, t: f32, row: f32) -> f32 {
-    std.f32.sin(x * 0.0135 + t * (1.5 - row * 0.3) + row * 0.9) + 0.35 * std.f32.sin(x * 0.031 - t * 1.1 + row * 2.0)
+/// A superellipse: 2 is an ellipse, 5 is the shape of a Mac icon.
+priv fn blob(mut st: bloodshot.Stage, cx: f32, cy: f32, rx: f32, ry: f32, power: f32, ink: ui.Color) {
+    if rx < 0.05 || ry < 0.05 { return }
+    let p: [ui.canvas.Pt; 48] = [pt(0.0, 0.0); 48]
+    for i in 0..48 {
+        let a = TAU * i.to_f32() / 48.0
+        let (c, s) = (std.f32.cos(a), std.f32.sin(a))
+        let k = std.f32.pow(std.f32.pow(c.abs(), power) + std.f32.pow(s.abs(), power), -1.0 / power)
+        p[i] = pt(cx + rx * c * k, cy + ry * s * k)
+    }
+    st.fill_polygon(p, ink, 1.0)
 }
 
-/// A stroke through `y(x)` as one strip of quads.
-priv fn stroke(mut st: bloodshot.Stage, x0: f32, x1: f32, thick: f32, ink: ui.Color, a: f32, y: (f32) -> f32) {
-    let n = std.num.clamp<f32>((x1 - x0) / 3.0, 1.0, 320.0).to_u64()
+priv fn disc(mut st: bloodshot.Stage, x: f32, y: f32, r: f32, ink: ui.Color) { blob(mut st, x, y, r, r, 2.0, ink) }
+
+/// Opens a sheet of paper that floats `lift` points above what is under it.
+priv fn sheet(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, lift: f32, alpha: f32 = 1.0) {
+    st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: ui.clamp01(alpha) })
+    st.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow { radius_px: 5.0 + lift * 2.2, dx_px: lift * 0.5, dy_px: lift * 1.1, tint: ui.Color.srgb(24u8, 14u8, 40u8, 0.42) }))
+}
+
+/// A strip of paper from the edge `y(x)` down to `low`, with the pale lip of a cut edge.
+priv fn strip(mut st: bloodshot.Stage, x0: f32, x1: f32, low: f32, ink: ui.Color, lip: f32, y: (f32) -> f32) {
+    let n: u64 = 72
+    let pale = bloodshot.mix_color(ink, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.45)
     for i in 0..n {
         let xa = x0 + (x1 - x0) * i.to_f32() / n.to_f32()
-        let xb = x0 + (x1 - x0) * (i + 1).to_f32() / n.to_f32()
-        // Offset each end along its own normal so a steep spike keeps the width of a flat run.
-        let e = (x1 - x0) / n.to_f32() * 0.5
+        let xb = std.num.min<f32>(x0 + (x1 - x0) * (i + 1).to_f32() / n.to_f32() + 0.5, x1)
         let (ya, yb) = (y(xa), y(xb))
-        let (sa, sb) = ((y(xa + e) - y(xa - e)) / (2.0 * e + 0.0001), (y(xb + e) - y(xb - e)) / (2.0 * e + 0.0001))
-        let (la, lb) = (thick / std.f32.sqrt(1.0 + sa * sa), thick / std.f32.sqrt(1.0 + sb * sb))
-        st.fill_quad_gradient([pt(xa + sa * la, ya - la), pt(xb + sb * lb, yb - lb), pt(xb - sb * lb, yb + lb), pt(xa - sa * la, ya + la)], [ink, ink, ink, ink], a)
+        quad(mut st, pt(xa, ya), pt(xb, yb), pt(xb, yb + lip), pt(xa, ya + lip), pale)
+        quad(mut st, pt(xa, ya + lip), pt(xb, yb + lip), pt(xb, low), pt(xa, low), ink)
     }
 }
 
-priv fn bump(d: f32, c: f32, w: f32, h: f32) -> f32 { let u = (d - c) / w; h * std.f32.exp(0.0 - u * u) }
-
-/// Heartbeat displacement at `d` points behind the pulse head.
-priv fn beat(d: f32) -> f32 { bump(d, 20.0, 7.0, 26.0) - bump(d, 38.0, 8.0, 150.0) + bump(d, 56.0, 8.0, 74.0) - bump(d, 100.0, 16.0, 22.0) }
-
-priv fn crest(x: f32, base: f32, t: f32, look: f32, row: f32) -> f32 { base + swell(x + look * (14.0 + 22.0 * row), t, row) * (7.0 + 3.0 * row) }
-
-/// The wallpaper: a red moon over three rows of water, drifting against the pointer.
-priv fn wallpaper(mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, r: ui.Rect, t: f32, look: f32, a: f32) {
-    box(mut v, "sky", r.x, r.y, r.w, r.h, fade(ui.Color.srgb(44u8, 4u8, 10u8, 1.0), a))
-    let m = r.w * 0.17
-    box(mut v, "moon", r.x + r.w * 0.66 - look * 10.0, r.y + r.h * 0.17, m, m, fade(INK, a), m * 0.5)
-    let tops: [ui.Color; 3] = [ui.Color.srgb(196u8, 30u8, 26u8, 1.0), ui.Color.srgb(132u8, 14u8, 20u8, 1.0), ui.Color.srgb(74u8, 6u8, 14u8, 1.0)]
-    for row in 0..3 {
-        let k = row.to_f32()
-        let n: u64 = 90
-        let base = r.y + r.h * (0.52 + 0.15 * k)
-        for i in 0..n {
-            let xa = r.x + r.w * i.to_f32() / n.to_f32()
-            let xb = std.num.min<f32>(r.x + r.w * (i + 1).to_f32() / n.to_f32() + 0.5, r.x + r.w) // overlap hides the seams
-            let low = r.y + r.h
-            st.fill_quad_gradient([pt(xa, crest(xa, base, t, look, k)), pt(xb, crest(xb, base, t, look, k)), pt(xb, low), pt(xa, low)], [tops[row], tops[row], NIGHT, NIGHT], a)
+/// A word of cut-out letters. They stand up one by one at `from` and drop back down at `to`.
+priv fn word(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, text: str, at: bloodshot.DisplaySpot, t: f32, from: f32, to: f32) {
+    if t <= from || t >= to + 0.45 { return }
+    let line = f.lines.get(text) ?? { return }
+    let size = line.face.size_pt
+    sheet(mut st, v, std.num.clamp<f32>(size * 0.06, 0.6, 7.0))
+    line.draw_with(mut st, at) { i, n =>
+        let k = i.to_f32()
+        let gap = std.num.min<f32>(0.045, 0.5 / n.to_f32())
+        let up = pop(t, from + gap * k)
+        let down = unit(t, to + gap * 0.4 * k, 0.26)
+        let tilt = if size > 40.0 { 0.035 * wave(k * 2.4 + 1.0) } else { 0.0 }
+        bloodshot.GlyphPose {
+            dy: size * 0.9 * (1.0 - up) + size * 1.3 * down * down + if size > 40.0 { 1.2 * wave(t * 2.6 + k * 0.8) } else { 0.0 }
+            rot_rad: tilt + 0.7 * (1.0 - up) * wave(k * 5.0 + 0.6)
+            alpha: unit(t, from + gap * k, 0.10) * (1.0 - down)
         }
     }
+    st.layer_end(v)
 }
 
-priv fn frame_edge(mut v: ui.View<bloodshot.PreviewMsg>, r: ui.Rect, a: f32) {
-    let _ = bloodshot.draw_panel(mut v, "bezel", ui.Rect.new(r.x - 7.0, r.y - 7.0, r.w + 14.0, r.h + 14.0), bloodshot.PanelSpec { radius: 12.0, border: fade(INK, a), border_w: 2.0 })
-    box(mut v, "stand", r.x + r.w * 0.5 - 34.0, r.y + r.h + 11.0, 68.0, 34.0, fade(DIM, a * 0.6))
-    box(mut v, "foot", r.x + r.w * 0.5 - 70.0, r.y + r.h + 45.0, 140.0, 4.0, fade(INK, a), 2.0)
+priv fn spot(x: f32, y: f32, ink: ui.Color, align: f32 = 0.0) -> bloodshot.DisplaySpot { bloodshot.DisplaySpot { x, y, align, ink } }
+
+/// How far to the right a new page still is; it slides in at `at`.
+priv fn page_x(t: f32, at: f32) -> f32 { 980.0 * (1.0 - out(unit(t, at - 0.1, 0.62))) }
+
+/// A full page with a hand-cut left edge.
+priv fn page(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, x: f32, ink: ui.Color) {
+    sheet(mut st, v, 14.0)
+    let n: u64 = 18
+    for i in 0..n {
+        let (a, b) = (i.to_f32() * 30.0, (i + 1).to_f32() * 30.0)
+        let (xa, xb) = (x - 18.0 + 5.0 * wave(a * 0.061) + 3.0 * wave(a * 0.17), x - 18.0 + 5.0 * wave(b * 0.061) + 3.0 * wave(b * 0.17))
+        quad(mut st, pt(xa, a), pt(990.0, a), pt(990.0, b + 0.5), pt(xb, b + 0.5), ink)
+    }
+    st.layer_end(v)
+}
+
+priv fn dot(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, x: f32, y: f32, r: f32, ink: ui.Color = DOT) {
+    if r < 0.1 { return }
+    sheet(mut st, v, 4.0)
+    disc(mut st, x, y, r, ink)
+    st.layer_end(v)
+}
+
+priv fn pointer(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, x: f32, y: f32, s: f32) {
+    sheet(mut st, v, 5.0)
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    st.fill_polygon([pt(x - 2.5 * s, y - 5.0 * s), pt(x + 16.5 * s, y + 13.6 * s), pt(x - 2.5 * s, y + 21.5 * s)], white, 1.0)
+    slab(mut st, x + 7.2 * s, y + 16.4 * s, 7.6 * s, 14.0 * s, -0.42, white)
+    st.fill_polygon([pt(x, y), pt(x + 12.4 * s, y + 12.2 * s), pt(x, y + 17.2 * s)], BLACK, 1.0)
+    slab(mut st, x + 6.6 * s, y + 15.2 * s, 3.6 * s, 11.6 * s, -0.42, BLACK)
+    st.layer_end(v)
+}
+
+priv fn tone(p: [ui.Color; 3], w: World) -> ui.Color {
+    let c = if w.mood < 1.0 { bloodshot.mix_color(p[0], p[1], w.mood) } else { bloodshot.mix_color(p[1], p[2], w.mood - 1.0) }
+    let g = 0.10 + 0.30 * (0.3 * c.r + 0.6 * c.g + 0.1 * c.b)
+    bloodshot.mix_color(ui.Color { r: g, g, b: g, a: 1.0 }, c, w.live)
+}
+
+/// A ridge or wave across the picture: `at` is its height, `deep` how much it answers the pointer.
+priv fn ridge(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, w: World, ink: ui.Color, at: f32, tall: f32, freq: f32, speed: f32, deep: f32) {
+    let k = w.r.w / 960.0
+    sheet(mut st, v, 6.0 * k * (0.25 + 0.75 * w.live))
+    strip(mut st, w.r.x, w.r.x + w.r.w, w.r.y + w.r.h, ink, 1.6 * k) { x => crest(w, x, at, tall, freq, speed, deep) }
+    st.layer_end(v)
+}
+
+priv fn crest(w: World, x: f32, at: f32, tall: f32, freq: f32, speed: f32, deep: f32) -> f32 {
+    let k = w.r.w / 960.0
+    let u = (x - w.r.x) / k + w.look * deep
+    w.r.y + w.r.h * at + k * tall * (wave(u * freq + w.t * speed + at * 40.0) + 0.45 * wave(u * freq * 2.3 - w.t * speed * 0.7 + at * 17.0))
+}
+
+/// Sky, sun or moon, clouds, birds and the farthest hills.
+priv fn world_back(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, w: World) {
+    let r = w.r
+    let k = r.w / 960.0
+    sheet(mut st, v, 0.0)
+    slab(mut st, r.x + r.w * 0.5, r.y + r.h * 0.5, r.w, r.h, 0.0, tone(SKY, w))
+    let night = unit(w.mood, 1.45, 0.5)
+    if night > 0.0 {
+        for i in 0..26 {
+            let j = i.to_f32()
+            let (x, y) = (r.x + r.w * (0.03 + 0.94 * ((i * 37) % 26).to_f32() / 26.0) - w.look * 2.0, r.y + r.h * (0.05 + 0.33 * ((i * 11) % 9).to_f32() / 9.0))
+            let s = 3.2 * night * (0.8 + 0.35 * wave(w.t * 3.0 + j * 1.9))
+            slab(mut st, x, y, s * 2.0, s * 0.7, 0.78, SUN)
+            slab(mut st, x, y, s * 2.0, s * 0.7, -0.78, SUN)
+        }
+    }
+    st.layer_end(v)
+    // The dot goes down as the sun and comes back up as the moon.
+    let m = w.mood
+    let y = if m < 1.0 { mix(0.24, 0.40, m) } else if m < 1.5 { mix(0.40, 1.0, soft((m - 1.0) * 2.0)) } else { mix(1.0, 0.24, soft((m - 1.5) * 2.0)) }
+    let grey = ui.Color.srgb(150u8, 150u8, 154u8, 1.0)
+    let face = if m < 1.5 { bloodshot.mix_color(grey, DOT, w.live) } else { CREAM }
+    let wake = 1.0 + 0.35 * bloodshot.impact_ring(w.t, 1.1)
+    dot(mut st, v, r.x + r.w * 0.80 - w.look * 5.0 * k, r.y + r.h * y, 50.0 * k * wake, face)
+    let puff = bloodshot.mix_color(tone(SKY, w), ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.72 - 0.5 * night)
+    for i in 0..2 {
+        let j = i.to_f32()
+        let (cx, cy) = (r.x + r.w * (0.16 + 0.36 * j) + k * (w.t * (9.0 + 5.0 * j) - w.look * (9.0 + 5.0 * j)), r.y + r.h * (0.17 + 0.08 * j) + k * 3.0 * wave(w.t * 0.9 + j))
+        sheet(mut st, v, 5.0 * k)
+        disc(mut st, cx - 30.0 * k, cy + 4.0 * k, 17.0 * k, puff)
+        disc(mut st, cx, cy - 6.0 * k, 26.0 * k, puff)
+        disc(mut st, cx + 32.0 * k, cy + 2.0 * k, 19.0 * k, puff)
+        slab(mut st, cx, cy + 13.0 * k, 66.0 * k, 16.0 * k, 0.0, puff)
+        st.layer_end(v)
+    }
+    if w.live > 0.5 && night <= 0.0 {
+        sheet(mut st, v, 4.0 * k)
+        for i in 0..3 {
+            let j = i.to_f32()
+            let (x, y) = (r.x + r.w * 0.40 + k * (w.t * 26.0 + j * 40.0), r.y + r.h * 0.13 + k * (20.0 * wave(j * 2.0) + 6.0 * wave(w.t * 1.3 + j)))
+            let flap = 0.45 + 0.45 * wave(w.t * 11.0 + j * 1.7)
+            slab(mut st, x - 7.0 * k, y - 6.0 * k * flap, 17.0 * k, 4.0 * k, flap * 0.8, BLACK)
+            slab(mut st, x + 7.0 * k, y - 6.0 * k * flap, 17.0 * k, 4.0 * k, 0.0 - flap * 0.8, BLACK)
+        }
+        st.layer_end(v)
+    }
+    ridge(mut st, v, w, tone(FAR, w), 0.50, 30.0, 0.0085, 0.0, 12.0)
+}
+
+/// Everything in front of the pop-up words.
+priv fn world_front(mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, w: World) {
+    let k = w.r.w / 960.0
+    ridge(mut st, v, w, tone(MIDDLE, w), 0.625, 17.0, 0.0105, 0.0, 22.0)
+    ridge(mut st, v, w, tone(NEAR, w), 0.70, 12.0, 0.014, 0.0, 34.0)
+    ridge(mut st, v, w, tone(SEA1, w), 0.765, 6.0, 0.021, 1.5, 48.0)
+    // A paper boat riding the first wave.
+    let x = w.r.x + w.r.w * 0.24 + k * (w.t * 15.0 - w.look * 14.0)
+    let e = 14.0 * k
+    let (a, b) = (crest(w, x - e, 0.765, 6.0, 0.021, 1.5, 48.0), crest(w, x + e, 0.765, 6.0, 0.021, 1.5, 48.0))
+    let (y, turn) = ((a + b) * 0.5 + 3.0 * k, (b - a) / (2.0 * e))
+    let paper = bloodshot.mix_color(tone(SKY, w), ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.85)
+    sheet(mut st, v, 4.0 * k)
+    st.fill_polygon([turned(x, y, -34.0 * k, -14.0 * k, turn), turned(x, y, 34.0 * k, -14.0 * k, turn), turned(x, y, 21.0 * k, 8.0 * k, turn), turned(x, y, -21.0 * k, 8.0 * k, turn)], paper, 1.0)
+    st.fill_polygon([turned(x, y, 0.0, -48.0 * k, turn), turned(x, y, 19.0 * k, -14.0 * k, turn), turned(x, y, 0.0, -14.0 * k, turn)], bloodshot.mix_color(paper, BLACK, 0.12), 1.0)
+    st.fill_polygon([turned(x, y, 0.0, -48.0 * k, turn), turned(x, y, 0.0, -14.0 * k, turn), turned(x, y, -19.0 * k, -14.0 * k, turn)], paper, 1.0)
+    st.layer_end(v)
+    ridge(mut st, v, w, tone(SEA2, w), 0.845, 7.0, 0.018, -1.9, 66.0)
+    ridge(mut st, v, w, tone(SEA3, w), 0.925, 8.0, 0.015, 2.3, 90.0)
+}
+
+/// `(dx, dy)` turned by `a` about `(x, y)`.
+priv fn turned(x: f32, y: f32, dx: f32, dy: f32, a: f32) -> ui.canvas.Pt {
+    let (c, s) = (std.f32.cos(a), std.f32.sin(a))
+    pt(x + dx * c - dy * s, y + dx * s + dy * c)
 }
 
 impl bloodshot.Painter for Film {
     fn draw(f: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let t = bloodshot.secs(sample.t_ns)
-        let root = v.style(ui.Style { bg: .Some(NIGHT) })
+        let root = v.style(ui.Style { bg: .Some(CREAM) })
         v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            if t < 4.0 { flatline(f, mut stage, mut v, t) }
-            else if t < 8.0 { title(f, mut stage, mut v, t) }
-            else if t < 12.0 { living(f, mut stage, mut v, t) }
-            else if t < 16.0 { rewrite(f, mut stage, mut v, t) }
-            else if t < 18.0 {
-                say(f, mut stage, v, "NOW, SOME", mid(206.0, INK), t, 16.0, 17.75)
-                say(f, mut stage, v, "NUMBERS.", mid(326.0, INK), t, 16.12, 17.75)
-            }
-            else if t < 22.0 { size(f, mut stage, mut v, t) }
-            else if t < 26.0 { processor(f, mut stage, mut v, t) }
-            else if t < 30.0 { crates(f, mut stage, mut v, t) }
-            else { finish(f, mut stage, mut v, t) }
-            let hit = bloodshot.impact_push(t - 4.0, 1.2) + bloodshot.impact_push(t - 14.0, 1.0) + bloodshot.impact_push(t - 30.0, 1.2)
-            bloodshot.HalationPass { tint: ui.Color { r: 1.0, g: 0.035, b: 0.012, a: 1.0 }, tight_intensity: 0.42, wide_intensity: 0.34, ambient_radius_px: 420.0, ambient_intensity: 0.12, flare: 0.7 * hit }.adjust(mut stage, v, NIGHT)
+            // Each page is drawn until the next one has covered it.
+            if t < 14.6 { desk(f, mut stage, v, t) }
+            if t > 13.8 && t < 18.6 { rewrite(f, mut stage, v, t) }
+            if t > 17.8 && t < 22.6 { size(f, mut stage, v, t) }
+            if t > 21.8 && t < 26.6 { processor(f, mut stage, v, t) }
+            if t > 25.8 && t < 30.1 { crates(f, mut stage, v, t) }
+            if t > 29.3 { finish(f, mut stage, v, t) }
+            stage.adjust(v, CREAM, [
+                bloodshot.gpu.LayerEffect.fractal_noise(bloodshot.gpu.NoiseField { scale_x_px: 5.0, scale_y_px: 3.0, seed: 11u32, octaves: 4u32 }, 0.035)
+                bloodshot.gpu.LayerEffect.film_grain(bloodshot.gpu.FilmGrain { luma: 0.012, chroma: 0.0, size_px: 1.6 }, 1)
+            ])
         }
     }
 }
 
-priv fn flatline(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    let head = 960.0 * unit(t, 0.0, 0.9)
-    let pulse = -40.0 + 1100.0 * unit(t, 2.9, 1.05)
-    stroke(mut st, 0.0, head, 1.3, INK, 1.0) { x => 330.0 + if t > 2.9 { beat(pulse - x) } else { 0.0 } }
-    say(f, mut st, v, "YOUR WALLPAPER", mid(170.0, INK), t, 0.7, 2.85)
-    say(f, mut st, v, "IS DEAD.", mid(258.0, INK), t, 1.5, 2.85)
-}
-
-priv fn title(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    let u = t - 4.0
-    let gone = unit(t, 7.7, 0.3)
-    let line = f.lines.get("PAPERFLOW") ?? { return }
-    let land = bloodshot.WordLanding { since_s: u + 0.06, from_scale: 1.06, from_track_em: 0.02 }
-    let spot = bloodshot.DisplaySpot { x: 480.0, y: 316.0, ink: INK, scale: 1.0 + u * 0.008, alpha: 1.0 - gone }
-    let water = bloodshot.MirrorReflect { gap_pt: 8.0, opacity: 0.62 * (1.0 - gone), depth_cap: 1.5, ripple_x_px: 26.0, ripple_y_px: 9.0, ripple_time_s: t * 2.4 }
-    water.draw(mut st, v, line, spot)
-    st.layer_begin(v, bloodshot.gpu.LayerTransform {})
-    line.draw_with(mut st, spot) { i, n => land.pose(i, n, line.face.size_pt) }
-    st.layer_end(v)
-    // The heartbeat line has become the surface of the water.
-    let wide = 480.0 * out(unit(t, 4.0, 0.8))
-    stroke(mut st, 480.0 - wide, 480.0 + wide, 0.8, INK, 0.8 * (1.0 - gone)) { x => 326.0 + swell(x, t * 1.6, 0.0) * 2.4 }
-    say(f, mut st, v, "LIVE WALLPAPERS FOR YOUR MAC", mid(476.0, INK), t, 5.0, 7.6)
-}
-
-priv fn living(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    let a = out(unit(t, 8.0, 0.5)) * (1.0 - unit(t, 11.72, 0.28))
-    let look = std.f32.sin((t - 8.0) * 1.5)
-    let r = ui.Rect.new(500.0, 112.0, 396.0, 248.0)
-    frame_edge(mut v, r, a)
-    wallpaper(mut st, mut v, r, t * 1.4, look, a)
-    say(f, mut st, v, "VIDEO.", left(178.0, INK), t, 8.1, 11.6)
-    say(f, mut st, v, "SCENES.", left(258.0, INK), t, 9.0, 11.6)
-    say(f, mut st, v, "LOCK SCREEN.", left(338.0, INK), t, 10.0, 11.6)
-    say(f, mut st, v, "PLAYS WALLPAPER ENGINE SCENES", left(400.0, INK), t, 10.35, 11.65)
-}
-
-priv fn rewrite(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    say(f, mut st, v, "WE WROTE IT IN", mid(160.0, INK), t, 12.0, 13.55)
-    let rust = f.lines.get("RUST.") ?? { return }
-    if t < 14.0 {
-        let rise = bloodshot.MaskedRise { since_s: t - 12.4, response_s: 0.36 }
-        let burst = unit(t, 13.5, 0.5)
-        if burst <= 0.0 { rise.draw(mut st, v, rust, mid(342.0, DIM)) } else {
-            let s = bloodshot.GlyphScatter { amount: burst * burst, seed: 7u32, spread_x_pt: 300.0, spread_y_pt: 90.0, gravity_pt: 190.0, spin_rad: 0.9 }
-            st.layer_begin(v, bloodshot.gpu.LayerTransform {})
-            rust.draw_with(mut st, mid(342.0, DIM)) { i, n => s.pose(i, n) }
-            st.layer_end(v)
-        }
-        return
+/// 0 to 14: the display, the click, and the three kinds of wallpaper.
+priv fn desk(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let zoom = soft(unit(t, 3.55, 0.85))
+    let r = ui.Rect.new(mix(270.0, 0.0, zoom), mix(142.0, 0.0, zoom), mix(420.0, 960.0, zoom), mix(236.0, 540.0, zoom))
+    if zoom < 1.0 {
+        let k = r.w / 420.0
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        sheet(mut st, v, 0.0)
+        slab(mut st, 480.0, 270.0, 962.0, 542.0, 0.0, MINT)
+        st.layer_end(v)
+        sheet(mut st, v, 8.0)
+        slab(mut st, cx, r.y + r.h + 40.0 * k, 74.0 * k, 70.0 * k, 0.0, ui.Color.srgb(196u8, 196u8, 204u8, 1.0))
+        blob(mut st, cx, r.y + r.h + 78.0 * k, 88.0 * k, 7.0 * k, 5.0, ui.Color.srgb(222u8, 222u8, 228u8, 1.0))
+        st.layer_end(v)
+        sheet(mut st, v, 9.0)
+        blob(mut st, cx, cy, 224.0 * k, 132.0 * k, 14.0, BLACK)
+        st.layer_end(v)
     }
-    let blood = f.lines.get("BLOOD.") ?? { return }
-    let gone = unit(t, 15.75, 0.25)
-    let land = bloodshot.WordLanding { since_s: t - 13.94, from_scale: 1.3, from_track_em: 0.14 }
-    st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 - gone })
-    blood.draw_with(mut st, mid(350.0, INK)) { i, n => land.pose(i, n, blood.face.size_pt) }
+    let mood = soft(unit(t, 10.45, 0.7)) + soft(unit(t, 11.95, 1.0))
+    let look = 0.9 * wave((t - 3.0) * 1.15) * unit(t, 4.4, 1.0)
+    let w = World { r, t: std.num.max<f32>(t - 3.0, 0.0), live: out(unit(t, 3.0, 0.5)), mood, look }
+    world_back(mut st, v, w)
+    word(f, mut st, v, "PaperFlow", spot(480.0, 316.0, BLACK, 0.5), t, 4.45, 8.75)
+    word(f, mut st, v, "Scenes", spot(90.0, 316.0, BLACK), t, 9.0, 10.3)
+    word(f, mut st, v, "Videos", spot(90.0, 316.0, CREAM), t, 10.6, 11.85)
+    word(f, mut st, v, "Lock screen", spot(90.0, 316.0, CREAM), t, 12.2, 14.4)
+    world_front(mut st, v, w)
+    word(f, mut st, v, "This is your wallpaper.", spot(480.0, 84.0, BLACK, 0.5), t, 0.25, 1.75)
+    word(f, mut st, v, "It just sits there.", spot(480.0, 84.0, BLACK, 0.5), t, 1.95, 3.3)
+    word(f, mut st, v, "Live wallpapers for your Mac", spot(480.0, 486.0, CREAM, 0.5), t, 5.4, 8.7)
+    // The pointer comes in, clicks at 3.0, then plays with the parallax.
+    let come = soft(unit(t, 2.0, 0.85))
+    let press = bloodshot.impact_push(t - 2.93, 0.5)
+    if t > 2.0 && t < 8.9 {
+        let away = soft(unit(t, 8.2, 0.6))
+        let (px, py) = (mix(1010.0, 606.0, come) , mix(560.0, 206.0, come))
+        let follow = unit(t, 3.6, 0.9)
+        let (qx, qy) = (480.0 + 300.0 * look, 402.0 + 26.0 * wave(t * 2.3))
+        pointer(mut st, v, mix(mix(px, qx, soft(follow)), 1020.0, away), mix(py, qy, soft(follow)), 1.7 * (1.0 - 0.2 * press))
+    }
+}
+
+/// 14 to 18: a rust-coloured page, then a red one dropped on top. The dot is the full stop of both.
+priv fn rewrite(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let x = page_x(t, 14.0)
+    page(mut st, v, x, RUST)
+    word(f, mut st, v, "Version 7 was written in", spot(96.0 + x, 172.0, CREAM), t, 14.25, 20.0)
+    word(f, mut st, v, "Rust", spot(90.0 + x, 372.0, CREAM), t, 14.6, 20.0)
+    let fall = unit(t, 15.7, 0.36)
+    if fall > 0.0 {
+        let y = -580.0 * (1.0 - fall * fall) - 16.0 * bloodshot.impact_push(t - 16.06, 0.4)
+        sheet(mut st, v, 16.0)
+        slab(mut st, 480.0, 270.0 + y, 1010.0, 590.0, 0.012 * (1.0 - fall), BLOOD)
+        st.layer_end(v)
+        word(f, mut st, v, "Version 8 is written in", spot(96.0, 172.0, CREAM), t, 16.15, 20.0)
+        word(f, mut st, v, "Blood", spot(90.0, 372.0, CREAM), t, 16.4, 20.0)
+    }
+    // It bounces in as one full stop, is knocked up by the red page and lands as the other.
+    let hop = unit(t, 15.95, 0.85)
+    let (from, to) = (stop_x(f, "Rust"), stop_x(f, "Blood"))
+    let first = pop(t, 14.95)
+    let y = 352.0 - 420.0 * (1.0 - out(unit(t, 14.75, 0.1))) - 250.0 * 4.0 * hop * (1.0 - hop) - 34.0 * bloodshot.impact_ring(t - 16.8, 0.5).abs()
+    dot(mut st, v, mix(from + x, to, hop), y, 21.0 * first)
+}
+
+priv fn stop_x(f: Film, text: str) -> f32 { let l = f.lines.get(text) ?? { return 480.0 }; 90.0 + l.width_pt + 30.0 }
+
+/// Heading, figure and verdict, riding on the page.
+priv fn verdict(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, words: (str, str, str), ink: ui.Color, x: f32, t: f32, from: f32) {
+    word(f, mut st, v, words.0, spot(70.0 + x, 150.0, BLACK), t, from + 0.2, from + 9.0)
+    word(f, mut st, v, words.1, spot(64.0 + x, 306.0, ink), t, from + 1.75, from + 9.0)
+    word(f, mut st, v, words.2, spot(70.0 + x, 386.0, BLACK), t, from + 2.0, from + 9.0)
+}
+
+priv fn parcel(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, x: f32, y: f32, side: f32, ink: ui.Color, text: str) {
+    sheet(mut st, v, 5.0)
+    slab(mut st, x, y - side * 0.5, side, side, 0.0, ink)
+    slab(mut st, x, y - side * 0.5, side * 0.13, side, 0.0, CREAM)
+    slab(mut st, x, y - side + side * 0.12, side, side * 0.10, 0.0, bloodshot.mix_color(ink, BLACK, 0.25))
     st.layer_end(v)
-    let w = blood.width_pt * out(unit(t, 14.35, 0.4))
-    box(mut v, "rule", 480.0 - w * 0.5, 370.0, w, 3.0, fade(INK, 1.0 - gone))
-    say(f, mut st, v, "THEN WE REWROTE IT IN", mid(160.0, INK), t, 14.05, 15.6)
+    let l = f.lines.get(text) ?? { return }
+    sheet(mut st, v, 1.0)
+    l.draw_with(mut st, spot(x, y + 34.0, BLACK, 0.5)) { _, _ => bloodshot.GlyphPose {} }
+    st.layer_end(v)
 }
 
-/// Heading, figure and verdict down the left side.
-priv fn verdict(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, words: (str, str, str), t: f32, from: f32) {
-    say(f, mut st, v, words.0, left(138.0, INK), t, from + 0.05, from + 3.7)
-    say(f, mut st, v, words.1, left(292.0, INK), t, from + 1.3, from + 3.7)
-    say(f, mut st, v, words.2, left(372.0, INK), t, from + 1.55, from + 3.7)
+/// 18 to 22: a balance. The two parcels have areas in the ratio of the two apps.
+priv fn size(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let x = page_x(t, 18.0)
+    page(mut st, v, x, SUN)
+    let a = if t > 18.95 { 0.0 - 0.30 * bloodshot.type_spring(t - 18.95, 0.7, 0.32) } else { 0.0 } + if t > 19.75 { 0.05 * bloodshot.type_spring(t - 19.75, 0.6, 0.3) } else { 0.0 }
+    let (px, py) = (690.0 + x, 128.0f32)
+    let arm: f32 = 128.0
+    sheet(mut st, v, 6.0)
+    slab(mut st, px, 290.0, 13.0, 330.0, 0.0, BLACK)
+    blob(mut st, px, 458.0, 74.0, 9.0, 4.0, BLACK)
+    st.layer_end(v)
+    sheet(mut st, v, 6.0)
+    slab(mut st, px, py, arm * 2.0 + 18.0, 11.0, a, BLACK)
+    let (l, r) = (turned(px, py, 0.0 - arm, 0.0, a), turned(px, py, arm, 0.0, a))
+    for p in [l, r] {
+        slab(mut st, p.x - 27.0, p.y + 78.0, 2.0, 164.0, 0.34, BLACK)
+        slab(mut st, p.x + 27.0, p.y + 78.0, 2.0, 164.0, -0.34, BLACK)
+        blob(mut st, p.x, p.y + 158.0, 66.0, 5.0, 4.0, BLACK)
+    }
+    st.layer_end(v)
+    dot(mut st, v, px, py, 15.0)
+    let one = unit(t, 18.6, 0.35)
+    let two = unit(t, 19.4, 0.35)
+    if one > 0.0 { parcel(f, mut st, v, l.x, l.y + 153.0 - 420.0 * (1.0 - one * one), 104.0, RUST, "25.3 MB") }
+    if two > 0.0 { parcel(f, mut st, v, r.x, r.y + 153.0 - 420.0 * (1.0 - two * two), 47.1, BLOOD, "5.2 MB") }
+    verdict(f, mut st, v, ("App size", "4.8\u{d7}", "smaller than Rust"), BLOOD, x, t, 18.0)
 }
 
-priv fn size(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    let a = 1.0 - unit(t, 21.7, 0.3)
-    let floor: f32 = 420.0
-    let full: f32 = 316.0
-    let rust = full * out(unit(t, 18.2, 0.7))
-    let blood = full * 5.18 / 25.25 * out(unit(t, 19.0, 0.5))
-    box(mut v, "a", 560.0, floor - rust, 120.0, rust, fade(DIM, a))
-    box(mut v, "b", 740.0, floor - blood, 120.0, blood, fade(INK, a))
-    box(mut v, "floor", 530.0, floor, 360.0, 1.5, fade(INK, a))
-    say(f, mut st, v, "RUST 25.3 MB", bloodshot.DisplaySpot { x: 620.0, y: 446.0, ink: INK }, t, 18.3, 21.6)
-    say(f, mut st, v, "BLOOD 5.2 MB", bloodshot.DisplaySpot { x: 800.0, y: 446.0, ink: INK }, t, 19.0, 21.6)
-    verdict(f, mut st, v, ("APP SIZE", "4.8\u{d7}", "SMALLER"), t, 18.0)
-}
-
-priv fn processor(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    let a = 1.0 - unit(t, 25.7, 0.3)
-    let x: f32 = 500.0
+/// 22 to 26: one strip per scene, as long as Rust's processor time, cut down to Blood's.
+priv fn processor(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let x = page_x(t, 22.0)
+    page(mut st, v, x, SKYBLUE)
+    let left = 505.0 + x
+    let k: f32 = 12.4
+    sheet(mut st, v, 4.0)
     for i in 0..8 {
-        let y = 112.0 + 38.0 * i.to_f32()
-        let g = out(unit(t, 22.2 + 0.07 * i.to_f32(), 0.7))
-        box(mut v, "r$i", x, y, CPU[i].0 * 12.6 * g, 11.0, fade(DIM, a))
-        box(mut v, "b$i", x, y + 13.0, CPU[i].1 * 12.6 * g, 11.0, fade(INK, a))
+        let j = i.to_f32()
+        let y = 96.0 + 43.0 * j
+        let roll = out(unit(t, 22.35 + 0.05 * j, 0.55))
+        let cut = t - snip(i)
+        let (long, short) = (CPU[i].0 * k * roll, CPU[i].1 * k)
+        let ink = bloodshot.mix_color(RUST, BLOOD, unit(cut, 0.0, 0.18))
+        if cut <= 0.0 { slab(mut st, left + long * 0.5, y, long, 27.0, 0.0, ink) } else {
+            slab(mut st, left + short * 0.5, y, short, 27.0, 0.0, ink)
+            // The offcut falls away.
+            slab(mut st, left + (short + long) * 0.5 + 30.0 * cut, y - 40.0 * cut + 620.0 * cut * cut, long - short, 27.0, cut * (1.6 + 0.3 * j), RUST)
+        }
     }
-    box(mut v, "axis", x - 6.0, 104.0, 1.5, 306.0, fade(INK, a))
-    say(f, mut st, v, "8 SCENES  /  RUST ABOVE, BLOOD BELOW", bloodshot.DisplaySpot { x, y: 446.0, align: 0.0, ink: INK }, t, 22.4, 25.6)
-    verdict(f, mut st, v, ("PROCESSOR", "20%+", "LESS CPU TIME"), t, 22.0)
-}
-
-priv fn crates(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    for i in 0..CRATES {
-        // Crates arrive in reading order and leave in a scattered one.
-        let come = out(unit(t, 26.1 + 0.005 * i.to_f32(), 0.3))
-        let go = unit(t, 27.2 + 0.0075 * ((i * 53) % CRATES).to_f32(), 0.35)
-        let s = 22.0 * come * (1.0 - go * go)
-        let cx = 520.0 + 29.0 * (i % 13).to_f32()
-        let cy = 116.0 + 29.0 * (i / 13).to_f32() + 60.0 * go * go
-        box(mut v, "c$i", cx - s * 0.5, cy - s * 0.5, s, s, bloodshot.mix_color(DIM, HOT, ui.clamp01(go * 3.0)), 2.0)
-    }
-    say(f, mut st, v, "RUST CRATES", left(138.0, INK), t, 26.05, 29.7)
-    say(f, mut st, v, "131", left(292.0, DIM), t, 26.4, 27.9)
-    say(f, mut st, v, "ZERO.", left(292.0, INK), t, 28.2, 29.7)
-    say(f, mut st, v, "JUST BLOOD AND MACOS FRAMEWORKS", left(372.0, INK), t, 28.35, 29.7)
-}
-
-priv fn finish(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
-    let u = t - 30.0
-    let dark = 1.0 - unit(t, LAST - 0.7, 0.6)
-    let line = f.lines.get("PAPERFLOW") ?? { return }
-    // The icon: three waves and a moon.
-    for row in 0..3 {
-        let k = row.to_f32()
-        let grow = 62.0 * out(unit(t, 30.0 + 0.1 * k, 0.6))
-        stroke(mut st, 480.0 - grow, 480.0 + grow, 3.6, bloodshot.mix_color(INK, DIM, k * 0.45), dark) { x => 104.0 + 30.0 * k + swell((x - 480.0) * 3.0, t * 1.5, k) * 7.0 }
-    }
-    let m = 21.0 * out(unit(t, 30.4, 0.5))
-    box(mut v, "dot", 524.0 - m * 0.5, 82.0 - m * 0.5, m, m, fade(HOT, dark), m * 0.5)
-    let land = bloodshot.WordLanding { since_s: u + 0.06, from_scale: 1.12, from_track_em: 0.08 }
-    st.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: dark, sx: 0.8, sy: 0.8, anchor_x: 480.0, anchor_y: 320.0 })
-    line.draw_with(mut st, mid(330.0, INK)) { i, n => land.pose(i, n, line.face.size_pt) }
     st.layer_end(v)
-    say(f, mut st, v, "WRITTEN IN BLOOD. FREE. OPEN SOURCE.", mid(394.0, INK), t, 30.7, LAST - 0.7)
-    say(f, mut st, v, "GITHUB.COM/NOOB-3301/LIVEWALLPAPER", mid(446.0, INK), t, 31.2, LAST - 0.7)
+    // Scissors, hinged on the dot, work down the strips.
+    if t > 22.8 {
+        let step = std.num.clamp<f32>((t - snip(0)) / 0.17, -1.0, 8.5)
+        let i = std.num.clamp<f32>(step, 0.0, 6.999)
+        let n = i.to_u64()
+        let u = soft(i - n.to_f32())
+        let edge = mix(CPU[n].1, CPU[n + 1].1, u) * k
+        let away = soft(unit(t, 24.75, 0.6))
+        let come = out(unit(t, 22.8, 0.45))
+        let bite = if step > -0.5 && step < 7.6 { (std.f32.cos(step * TAU) * 0.5 + 0.5) } else { 0.0 }
+        let gape = 0.40 * (1.0 - bite) + 0.05
+        let (cx, cy) = (left + edge + 22.0, 96.0 + 43.0 * (n.to_f32() + u) + 60.0 + 420.0 * (1.0 - come) + 460.0 * away)
+        sheet(mut st, v, 8.0)
+        for s in [-1.0f32, 1.0f32] {
+            let turn = s * gape * 0.5 - 0.32
+            let (tip, l, r) = (turned(cx, cy, 0.0 - s * 1.0, -98.0, turn), turned(cx, cy, -7.0, 6.0, turn), turned(cx, cy, 7.0, 6.0, turn))
+            st.fill_polygon([tip, r, l], if s > 0.0 { ui.Color.srgb(236u8, 236u8, 242u8, 1.0) } else { ui.Color.srgb(206u8, 206u8, 216u8, 1.0) }, 1.0)
+            let h = turned(cx, cy, 0.0 - s * 17.0, 46.0, turn)
+            let m = turned(cx, cy, 0.0 - s * 7.0, 20.0, turn)
+            slab(mut st, m.x, m.y, 9.0, 36.0, turn + s * 0.35, BLACK)
+            disc(mut st, h.x, h.y, 19.0, BLACK)
+            disc(mut st, h.x, h.y, 10.0, SKYBLUE)
+        }
+        st.layer_end(v)
+        dot(mut st, v, cx, cy, 6.0)
+    }
+    word(f, mut st, v, "8 wallpapers, 8 strips, longer is worse", spot(left, 470.0, BLACK), t, 22.7, 40.0)
+    verdict(f, mut st, v, ("CPU time", "20%+", "less than Rust"), BLOOD, x, t, 22.0)
 }
 
+/// When strip `i` is cut.
+priv fn snip(i: u64) -> f32 { 23.25 + 0.17 * i.to_f32() }
+
+/// 26 to 29.5: a wall of 131 crates and a ball.
+priv fn crates(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let x = page_x(t, 26.0)
+    page(mut st, v, x, MINT)
+    let hit: f32 = 27.5
+    sheet(mut st, v, 4.0)
+    for i in 0..CRATES {
+        let (col, row) = ((i % 11).to_f32(), (i / 11).to_f32())
+        let c = std.num.max<f32>(t - hit - 0.012 * col - 0.008 * row, 0.0)
+        let noise = wave(i.to_f32() * 12.9)
+        let land = out(unit(t, 26.15 + 0.045 * row + 0.006 * col, 0.4))
+        let bx = 560.0 + x + 31.0 * col + c * (340.0 + 260.0 * noise)
+        let by = 452.0 - 33.0 * row - 500.0 * (1.0 - land) - c * (330.0 + 26.0 * row + 160.0 * wave(i.to_f32() * 7.7)) + 1100.0 * c * c
+        if by > 580.0 || bx > 1000.0 { continue }
+        let turn = c * 7.0 * noise
+        slab(mut st, bx, by, 29.0, 29.0, turn, bloodshot.mix_color(RUST, SUN, 0.16 + 0.14 * noise))
+        slab(mut st, bx, by, 29.0, 5.0, turn, bloodshot.mix_color(RUST, BLACK, 0.35))
+    }
+    st.layer_end(v)
+    // The dot rolls in, scatters the wall and rolls back to stand by the zero.
+    let run = unit(t, 26.9, hit - 26.9)
+    let back = out(unit(t, hit, 0.9))
+    dot(mut st, v, if t < hit { mix(-60.0, 520.0, run * run) } else { mix(520.0, 392.0, back) }, 434.0 - 46.0 * bloodshot.impact_ring(t - hit, 0.7).abs(), 34.0)
+    word(f, mut st, v, "Rust crates", spot(70.0 + x, 150.0, BLACK), t, 26.2, 40.0)
+    word(f, mut st, v, "131", spot(64.0 + x, 306.0, RUST), t, 26.5, 27.5)
+    word(f, mut st, v, "Zero", spot(64.0 + x, 306.0, BLOOD), t, 27.85, 40.0)
+}
+
+/// 29.5 to the end: the pieces settle into the app icon.
+priv fn finish(f: Film, mut st: bloodshot.Stage, v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let x = page_x(t, 29.5)
+    page(mut st, v, x, CREAM)
+    let s = pop(t, 29.9)
+    let (cx, cy) = (480.0 + x, 158.0f32)
+    let half = 92.0 * s
+    if half > 1.0 {
+        sheet(mut st, v, 12.0)
+        blob(mut st, cx, cy, half, half, 5.0, BLACK)
+        st.layer_end(v)
+    }
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    for row in 0..3 {
+        let j = row.to_f32()
+        let go = out(unit(t, 30.35 + 0.14 * j, 0.6))
+        if go <= 0.0 { continue }
+        sheet(mut st, v, 2.5)
+        let y0 = cy - 27.0 + 30.4 * j
+        let ink = bloodshot.mix_color(white, BLACK, [0.0f32, 0.42f32, 0.72f32][row])
+        let n: u64 = 60
+        let (a, b) = (cx - 62.0, cx - 62.0 + 124.0 * go)
+        for i in 0..n {
+            let (xa, xb) = (mix(a, b, i.to_f32() / n.to_f32()), mix(a, b, (i + 1).to_f32() / n.to_f32()) + 0.3)
+            let (ya, yb) = (y0 + 7.0 * wave((xa - cx) * 0.074 + 4.3 - t * 1.6), y0 + 7.0 * wave((xb - cx) * 0.074 + 4.3 - t * 1.6))
+            quad(mut st, pt(xa, ya - 3.9), pt(xb, yb - 3.9), pt(xb, yb + 3.9), pt(xa, ya + 3.9), ink)
+        }
+        disc(mut st, a, y0 + 7.0 * wave((a - cx) * 0.074 + 4.3 - t * 1.6), 3.9, ink)
+        disc(mut st, b, y0 + 7.0 * wave((b - cx) * 0.074 + 4.3 - t * 1.6), 3.9, ink)
+        st.layer_end(v)
+    }
+    // The dot drops into its place in the icon.
+    let fall = unit(t, 30.55, 0.45)
+    if fall > 0.0 { dot(mut st, v, cx + 52.0, cy - 43.0 - 260.0 * (1.0 - fall * fall) - 20.0 * bloodshot.impact_ring(t - 31.0, 0.8).abs(), 10.6) }
+    word(f, mut st, v, "PaperFlow", spot(480.0 + x, 376.0, BLACK, 0.5), t, 30.9, 60.0)
+    word(f, mut st, v, "Free and open source. Written in Blood.", spot(480.0, 450.0, BLACK, 0.5), t, 31.5, 60.0)
+    word(f, mut st, v, "github.com/NOOB-3301/LiveWallpaper", spot(480.0, 490.0, DOT, 0.5), t, 32.0, 60.0)
+}
+
+/// Plucked strings and a brushed beat, kept under the paper.
 priv fn music() -> audio.Buffer {
-    let end = bloodshot.ms((LAST * 1000.0).to_u64())
-    let s = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), end)
-    let kit = audio.Rack.braun_kit()
-    // The pulse, then the title. Bars start at 1 and last two seconds.
-    s.drum_hit(audio.DrumSpec { at_ns: bloodshot.ms(2950), role: .Kick, vel: 0.95 })
-    s.drum_hit(audio.DrumSpec { at_ns: bloodshot.ms(3250), role: .Kick, vel: 0.75 })
-    for at in [4000u64, 14000, 30000] { s.boom(audio.BoomSpec { at_ns: bloodshot.ms(at), midi: 26.0 }) }
-    for at in [4000u64, 30000] { s.braam(audio.BraamSpec { at_ns: bloodshot.ms(at), dur_ns: bloodshot.ms(3400), midi: 26.0, vel: 0.26 }) }
-    for (a, b) in [(3000u64, 4000u64), (13000, 14000), (17000, 18000), (29000, 30000)] { s.riser_ns(audio.Rack.tension_riser(), bloodshot.ms(a), bloodshot.ms(b), -12.0) }
-    s.drums(kit, .Kick, 5u32, 6u32, "x...x...x...x...", "9...7...8...7...")
-    s.drums(kit, .Kick, 8u32, 15u32, "x...x...x...x.x.", "9...7...9...7.5.")
-    s.drums(kit, .ClosedHat, 5u32, 6u32, "..x...x...x...x.", "..5...5...5...6.")
-    s.drums(kit, .ClosedHat, 10u32, 15u32, "x.xxx.xxx.xxx.xx", "3.643.643.643.64")
-    s.drums(kit, .Clap, 10u32, 15u32, "....x.......x...", "....7.......8...")
-    s.bass(audio.Rack.warm_analog_sub(), 5u32, 6u32, "1..1..1.1..1..2.", "8..6..7.8..6..7.", 1, 0.0)
-    s.bass(audio.Rack.warm_analog_sub(), 8u32, 15u32, "1.1..1.11.1..3.2", "8.6..7.68.6..7.7", 1, 0.0)
-    s.pluck(audio.Rack.glass_fm_pluck(), 3u32, 6u32, "1...5...3...2...", "5...4...4...4...", 4)
-    s.pluck(audio.Rack.glass_fm_pluck(), 10u32, 15u32, "1.5.3.5.2.5.3.1.", "5.3.4.3.5.3.4.3.", 4)
-    s.pluck(audio.Rack.glass_fm_pluck(), 16u32, 17u32, "1.......5.......", "5.......4.......", 4)
-    s.tail_fade(bloodshot.ms(33800))
+    let s = audio.Score.new(audio.Groove.straight(120.0), audio.Key.major(0u8), bloodshot.ms((LAST * 1000.0).to_u64()))
+    let chords: [[f32; 4]; 4] = [[60.0, 64.0, 67.0, 72.0], [57.0, 60.0, 64.0, 69.0], [53.0, 60.0, 65.0, 69.0], [55.0, 59.0, 62.0, 67.0]]
+    let order: [u64; 8] = [0, 2, 1, 3, 2, 1, 3, 2]
+    // Nothing plays until the click at 3.0 wakes the wallpaper.
+    for step in 12u64..124u64 {
+        let bar = step / 8
+        let chord = chords[bar % 4]
+        let at = bloodshot.ms(step * 250)
+        s.string_pluck(audio.PluckSpec { at_ns: at, midi: chord[order[step % 8]] + 12.0, vel: if step % 4 == 0 { 0.8 } else { 0.56 }, pan: if step % 2 == 0 { -0.25 } else { 0.25 } })
+        if step % 4 == 0 && step >= 16 { s.string_pluck(audio.PluckSpec { at_ns: at, midi: chord[0] - 24.0, vel: 0.9, bright: 0.3, damping: 0.4 }) }
+    }
+    for note in [36.0f32, 48.0f32, 60.0f32, 64.0f32, 67.0f32, 72.0f32, 76.0f32] { s.string_pluck(audio.PluckSpec { at_ns: bloodshot.ms(31000), midi: note, vel: 0.8, damping: 0.1 }) }
+    s.drums(audio.Rack.braun_kit(), .Kick, 5u32, 15u32, "x.......x.......", "7.......6.......")
+    s.drums(audio.Rack.hardware_foley(), .FoleyTick, 5u32, 15u32, "..x...x...x...x.", "..4...5...4...5.")
     s.bounce_raw(audio.KitBank.empty())
+}
+
+priv fn ns(s: f64) -> u64 { (s * 1000000000.0).to_u64() }
+
+/// One sound for every contact in the picture.
+priv fn effects(mut tr: audio.sfx.Track) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let thock = bloodshot.read_wav("assets/sfx/thock.wav")?
+    let swoosh = bloodshot.read_wav("assets/sfx/swoosh.wav")?
+    // Letters standing up.
+    for (at, n, pitch) in [(0.25f64, 19u64, 620.0f64), (1.95, 15, 520.0), (4.45, 9, 500.0), (9.0, 6, 560.0), (10.6, 6, 600.0), (12.2, 10, 520.0), (14.6, 4, 360.0), (16.4, 5, 420.0), (19.75, 4, 640.0), (23.75, 4, 640.0), (26.5, 3, 480.0), (27.85, 4, 640.0), (30.9, 9, 560.0)] {
+        for i in 0..n { tr.tap(ns(at + std.num.min<f64>(0.045, 0.5 / n.to_f64()) * i.to_f64()), pitch * (1.0 + 0.05 * (i % 5).to_f64()), 0.6, 60.0, 0.5, -0.3 + 0.07 * i.to_f32(), 0.30) }
+    }
+    // The click, the wake-up and the zoom.
+    tr.mouse_click(ns(2.97), 0.15, 1.3)
+    tr.modal_pop(ns(3.05), 1.0)
+    for (at, hz) in [(3.08f64, 523.25f64), (3.15, 659.25), (3.22, 783.99), (3.29, 1046.5)] { tr.chime(ns(at), hz, 700.0, 0.3, 0.0, 0.16) }
+    tr.sample_hit(swoosh, ns(3.8), -3.0, 0.0, 0.8)
+    // Sunset, night, stars.
+    tr.wipe_zip(ns(10.45), 420.0, 0.0, 0.7)
+    tr.sample_hit(swoosh, ns(12.2), -6.0, 0.2, 0.65)
+    for i in 0u64..6u64 { tr.chime(ns(12.7 + 0.09 * i.to_f64()), 1318.5 + 196.0 * ((i * 3) % 5).to_f64(), 420.0, 0.2, -0.5 + 0.2 * i.to_f32(), 0.09) }
+    // Pages sliding in.
+    for at in [13.95f64, 17.95, 21.95, 25.95, 29.45] { tr.page_flip(ns(at), 0.2, 1.6); tr.friction(ns(at), 380.0, 700.0, 3200.0, 0.7, -0.4, 0.5) }
+    // Full stop, red page, full stop.
+    tr.sample_hit(thock, ns(14.98), -6.0, 0.1, 1.3)
+    tr.sample_hit(swoosh, ns(15.85), -2.0, 0.0, 1.2)
+    tr.stamp_thunk(ns(16.05), 0.0, 1.8)
+    tr.sample_hit(thock, ns(16.8), -3.0, 0.2, 1.1)
+    // Parcels and the creak of the balance.
+    tr.stamp_thunk(ns(18.95), 0.1, 1.5)
+    tr.friction(ns(19.05), 420.0, 260.0, 620.0, 0.2, 0.3, 0.5)
+    tr.sample_hit(thock, ns(19.75), -3.0, 0.5, 1.35)
+    // Strips unrolling, then eight snips.
+    for i in 0u64..8u64 { tr.brush(ns(22.35 + 0.05 * i.to_f64()), 160.0, 2400.0 + 160.0 * i.to_f64(), 0.2, 0.5) }
+    for i in 0u64..8u64 {
+        let at = snip(i).to_f64()
+        tr.friction(ns(at - 0.07), 75.0, 2600.0, 7400.0, 0.3, 0.3, 0.9)
+        tr.tap(ns(at), 2400.0, 0.7, 26.0, 0.9, 0.3, 0.55)
+    }
+    // Crates stacking, the roll, the crash and the tumble.
+    for i in 0u64..12u64 { tr.tap(ns(26.4 + 0.045 * i.to_f64()), 240.0 + 14.0 * i.to_f64(), 0.6, 70.0, 0.5, 0.4, 0.42) }
+    tr.friction(ns(26.9), 600.0, 180.0, 900.0, -0.8, 0.1, 0.8)
+    tr.stamp_thunk(ns(27.5), 0.1, 2.0)
+    for i in 0u64..26u64 { tr.tap(ns(27.52 + 0.034 * i.to_f64() + 0.012 * ((i * 7) % 5).to_f64()), 200.0 + 60.0 * ((i * 5) % 7).to_f64(), 0.55, 80.0, 0.6, -0.1 + 0.035 * i.to_f32(), 0.5 - 0.012 * i.to_f64()) }
+    // The icon coming together.
+    tr.sample_hit(thock, ns(29.98), -5.0, 0.0, 0.9)
+    for i in 0u64..3u64 { tr.highlighter_swipe(ns(30.35 + 0.14 * i.to_f64()), 300.0, -0.3, 0.3, 0.8) }
+    tr.modal_pop(ns(31.0), 1.2)
+    tr.chime(ns(31.0), 1046.5, 1400.0, 0.3, 0.1, 0.2)
 }
 
 priv fn soundtrack(path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
     let track = audio.sfx.Track.new(bloodshot.ms((LAST * 1000.0).to_u64()), 48000u32)
-    track.mix_buffer(music(), 0, 0.0)
-    track.glide_tone(bloodshot.ms(150), 2700.0, 880.0, 880.0, 0.0, 0.0, 0.035)
-    for (at, hz) in [(16.0f64, 220.0f64), (19.3, 293.66), (19.55, 440.0), (23.3, 293.66), (23.55, 440.0), (28.2, 587.33), (31.2, 440.0)] { track.add_harmonic_tick(at, hz, 0.0, -15.0) }
-    bloodshot.write_wav_i16(path, track.master_clean(-15.0, -1.6))?
+    effects(mut track)?
+    track.mix_buffer(music(), 0, -9.0)
+    bloodshot.write_wav_i16(path, track.master_clean(-16.0, -1.6))?
 }
 
 priv fn scene(wav: Option<str>) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
-    let serif = "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf"
-    let mono = "assets/fonts/openmono-brand-700.ttf"
-    let _ = bloodshot.register_font_file(serif, 16u8)
-    let _ = bloodshot.register_font_file(mono, 17u8)
+    let heavy = "/System/Library/Fonts/Avenir Next.ttc#AvenirNext-Heavy"
+    let plain = "/System/Library/Fonts/Avenir Next.ttc#AvenirNext-DemiBold"
+    let _ = bloodshot.register_font_file(heavy, 16u8)
+    let _ = bloodshot.register_font_file(plain, 17u8)
     let lines: Map<str, bloodshot.DisplayLine> = Map.new()
-    let set: Vec<(str, f32)> = [("PAPERFLOW", 166.0), ("YOUR WALLPAPER", 78.0), ("IS DEAD.", 78.0), ("VIDEO.", 70.0), ("SCENES.", 70.0), ("LOCK SCREEN.", 70.0)
-        ("WE WROTE IT IN", 52.0), ("THEN WE REWROTE IT IN", 52.0), ("RUST.", 200.0), ("BLOOD.", 210.0), ("NUMBERS.", 150.0)
-        ("APP SIZE", 50.0), ("PROCESSOR", 50.0), ("RUST CRATES", 50.0), ("4.8\u{d7}", 170.0), ("20%+", 170.0), ("131", 170.0), ("ZERO.", 150.0), ("SMALLER", 74.0), ("LESS CPU TIME", 56.0)]
-    for (text, size_pt) in set { lines.insert(text.clone(), bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: 16u8, size_pt, squeeze: 0.76, tracking_em: -0.01 })?) }
-    let small = ["NOW, SOME", "LIVE WALLPAPERS FOR YOUR MAC", "PLAYS WALLPAPER ENGINE SCENES", "RUST 25.3 MB", "BLOOD 5.2 MB", "8 SCENES  /  RUST ABOVE, BLOOD BELOW", "JUST BLOOD AND MACOS FRAMEWORKS", "WRITTEN IN BLOOD. FREE. OPEN SOURCE.", "GITHUB.COM/NOOB-3301/LIVEWALLPAPER"]
-    for text in small { lines.insert(text.clone(), bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: 17u8, size_pt: 17.0, tracking_em: 0.05 })?) }
+    let big: Vec<(str, f32)> = [("PaperFlow", 150.0), ("Scenes", 130.0), ("Videos", 130.0), ("Lock screen", 104.0), ("Rust", 230.0), ("Blood", 230.0)
+        ("4.8\u{d7}", 150.0), ("20%+", 132.0), ("131", 150.0), ("Zero", 150.0), ("App size", 46.0), ("CPU time", 46.0), ("Rust crates", 46.0)]
+    for (text, size_pt) in big { lines.insert(text.clone(), bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: 16u8, size_pt, tracking_em: -0.03 })?) }
+    let small: Vec<(str, f32)> = [("This is your wallpaper.", 44.0), ("It just sits there.", 44.0), ("Live wallpapers for your Mac", 34.0), ("Version 7 was written in", 42.0), ("Version 8 is written in", 42.0)
+        ("smaller than Rust", 42.0), ("less than Rust", 42.0), ("25.3 MB", 21.0), ("5.2 MB", 21.0), ("8 wallpapers, 8 strips, longer is worse", 19.0), ("Free and open source. Written in Blood.", 27.0), ("github.com/NOOB-3301/LiveWallpaper", 23.0)]
+    for (text, size_pt) in small { lines.insert(text.clone(), bloodshot.DisplayLine.shape(text, bloodshot.DisplayFace { slot: 17u8, size_pt, tracking_em: -0.01 })?) }
     let clips: Vec<bloodshot.AudioClip> = match wav {
         .Some(path) => { soundtrack(path)?; [bloodshot.AudioClip.single(path)] }
         .None => []
     }
     let end = bloodshot.ms((LAST * 1000.0).to_u64())
-    let cuts: Vec<u64> = []
-    for s in [4000u64, 8000, 12000, 14000, 16000, 18000, 22000, 26000, 30000] { cuts.push(bloodshot.ms(s)) }
     bloodshot.Scene<Film> {
         title: "PaperFlow", duration_ns: end, tl: bloodshot.CompiledTimeline.empty(end)
         spec: bloodshot.CanvasSpec { deep: true, ..bloodshot.CanvasSpec.hd1080p60() }
-        rig: Film { lines: move lines }, audio: clips, cuts
-        fonts: [bloodshot.FontSpec { slot: 16u8, spec: serif }, bloodshot.FontSpec { slot: 17u8, spec: mono }]
+        rig: Film { lines: move lines }, audio: clips
+        fonts: [bloodshot.FontSpec { slot: 16u8, spec: heavy }, bloodshot.FontSpec { slot: 17u8, spec: plain }]
     }
 }
 
@@ -313,7 +603,7 @@ pub fn main() -> u8 {
         try {
             params.apply_cli_overrides()?
             let .Some(opts) = params.finish()? else { return 0u8 }
-            let wav: Option<str> = if opts.uses_audio() { .Some("target/paperflow.wav") } else { .None }
+            let wav: Option<str> = if opts.uses_audio() { .Some("target/paper-mix.wav") } else { .None }
             bloodshot.run_scene_cli(scene(wav)?, opts)
         } catch { e => { std.sys.Stdio.eprintln("PaperFlow: ${e.detail}"); 1u8 } }
     }
