@@ -69,10 +69,10 @@ priv fn turn(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move 
     v.row(key, ui.Box { gap: 10.0, align: .Center, min_h: 28.0 }) { mut v =>
         v.text_box("label", label, .Fill, .Hug, l.body)
         v.row("track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, style: track, justify: if on { .End } else { .Start } }) { mut v => v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob }) }
-        v.on_click(msg)
-        v.describe_switch(on)
-        v.describe_label(label)
     }
+    v.on_click(msg)
+    v.describe_switch(on)
+    v.describe_label(label)
 }
 priv fn slide(mut v: ui.View<Msg>, l: Look, label: str, what: Slide, value: f64, low: f64, high: f64) {
     setting(mut v, l, label, label) { mut v =>
@@ -157,9 +157,9 @@ priv fn entry(mut v: ui.View<Msg>, l: Look, a: App, key: str, label: str, symbol
         one(mut v, "t", label, SIDE - 90.0, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, l.t.text)
         v.space()
         if count > 0 { v.text("n", "$count", l.small) }
-        v.on_click(.Go { room: room.clone() })
-        v.describe_label(label)
     }
+    v.on_click(.Go { room: room.clone() })
+    v.describe_label(label)
 }
 
 priv fn side(mut v: ui.View<Msg>, l: Look, a: App) {
@@ -312,10 +312,10 @@ priv fn card(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item, w: f32) {
             one(mut v, "n", i.name(), w - 24.0, 13.0, ui.FACE_MEDIUM, l.t.text)
             one(mut v, "a", about(a, i), w - 24.0, 11.5, ui.FACE_REGULAR, l.t.muted)
         }
-        v.on_click(.Item { id: i.id.clone() })
-        v.on_right_click(.ItemMenu { id: i.id.clone() })
-        v.describe_label(i.name())
     }
+    v.on_click(.Item { id: i.id.clone() })
+    v.on_right_click(.ItemMenu { id: i.id.clone() })
+    v.describe_label(i.name())
 }
 
 priv fn line(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item, w: f32) {
@@ -328,10 +328,10 @@ priv fn line(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item, w: f32) {
             one(mut v, "a", about(a, i), w - 210.0, 11.5, ui.FACE_REGULAR, l.t.muted)
         }
         if a.is_playing(i.id) { ui.kit.badge(mut v, "b", "Playing", .Ok, l.m) }
-        v.on_click(.Item { id: i.id.clone() })
-        v.on_right_click(.ItemMenu { id: i.id.clone() })
-        v.describe_label(i.name())
     }
+    v.on_click(.Item { id: i.id.clone() })
+    v.on_right_click(.ItemMenu { id: i.id.clone() })
+    v.describe_label(i.name())
 }
 
 priv fn inspector(mut v: ui.View<Msg>, l: Look, a: App, i: pf.core.Item) {
@@ -594,9 +594,9 @@ priv fn poster(mut v: ui.View<Msg>, l: Look, a: App, f: Find, w: f32) {
             show_picture(mut v, l, a, "w:${f.id}", "photo", w - 12.0, (w - 12.0) * 0.5625, 8.0)
             one(mut v, "n", f.title, w - 16.0, 13.0, ui.FACE_MEDIUM, l.t.text)
             one(mut v, "s", kind_line(f), w - 16.0, 11.5, ui.FACE_REGULAR, l.t.muted)
-            v.on_click(.Open { find: f.clone() })
-            v.describe_label(f.title)
         }
+        v.on_click(.Open { find: f.clone() })
+        v.describe_label(f.title)
         get_it(mut v, l, a, f)
     }
 }
@@ -772,4 +772,43 @@ priv fn settings(mut v: ui.View<Msg>, l: Look, a: App) {
             v.text("u", a.checked, l.small)
         }
     }
+}
+
+/// What the window sends when somebody clicks at `x`, `y`; for the tests.
+priv fn sent(a: App, mut w: ui.Scene<Msg>, x: f32, y: f32) -> Vec<Msg> {
+    let heard: Vec<Msg> = []
+    for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        w.input_with(mut heard, ev, { _h, mut v => draw(a, mut v) }, { mut h, move m, move c => h.push(move m); c })
+    }
+    heard
+}
+
+test "a click anywhere on a row or a card counts" {
+    let a = App {}
+    let _ = a.add([pf.core.Item { id: "A", path: "/a.mp4" }, pf.core.Item { id: "B", path: "/b.mp4" }], 0)
+    let w: ui.Scene<Msg> = ui.Scene.open(8192, 1200.0, 780.0)
+    let sh = ui.FakeShell {}
+    for _ in 0..2 { let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) }) }
+    // Names, pictures and the space between them.
+    for (x, y, room) in [(30.0f32, 84.0f32, Room.All), (60.0, 120.0, .Desk), (190.0, 120.0, .Desk), (80.0, 150.0, .Lock), (60.0, 180.0, .Scenes), (60.0, 246.0, .Lists), (60.0, 306.0, .Workshop), (60.0, 340.0, .Downloads)] {
+        let m = sent(a, mut w, x, y)
+        assert m.len() == 1 && m[0] is .Go { room: r } && r == room
+    }
+    for (x, y, id) in [(250.0f32, 130.0f32, "A"), (300.0, 190.0, "A"), (300.0, 246.0, "A"), (300.0, 262.0, "A"), (500.0, 130.0, "B"), (540.0, 246.0, "B")] {
+        let m = sent(a, mut w, x, y)
+        assert m.len() == 1 && m[0] is .Item { id: i } && i == id
+    }
+    // A switch counts on its words too.
+    a.room = .Settings
+    a.message = ""
+    for _ in 0..2 { w.invalidate(); let _ = w.step_outline_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) }) }
+    let flips: u64 = 0
+    let y: f32 = 100.0
+    while y < 780.0 {
+        let (words, knob) = (sent(a, mut w, 300.0, y), sent(a, mut w, 1140.0, y))
+        if knob.len() == 1 && knob[0] is .Flag { .. } { flips += 1; assert words.len() == 1 && words[0] is .Flag { .. } }
+        y += 10.0
+    }
+    assert flips >= 6
+    w.close()
 }
