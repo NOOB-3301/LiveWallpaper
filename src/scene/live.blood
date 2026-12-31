@@ -2,7 +2,13 @@
 namespace pf.scene
 
 /// What a change needs before the next draw.
-priv struct Changes { place: bool = false, text: bool = false, rebuild: bool = false }
+priv struct Changes {
+    place: bool = false
+    text: bool = false
+    rebuild: bool = false
+    /// Effect passes with new constants: layer, effect, pass.
+    tuned: Vec<(u64, u64, u64)> = []
+}
 
 priv fn fixed(v: std.json.Value) -> Bound { Bound { value: v.clone() } }
 
@@ -208,6 +214,7 @@ priv fn Engine.obey(mut e: Engine, events: script.Events) needs { std.sys.Fs, pf
 /// Prepares what the changes touched.
 priv fn Engine.apply(mut e: Engine, c: Changes) needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } {
     if c.rebuild { e.rebuild(); return }
+    for t in c.tuned { e.retune(t.0, t.1, t.2) }
     if c.place { e.settle(); for i in 0..e.drawn.len() { if e.drawn[i].spot is .Some(_) { e.drawn[i].spot = e.place(i, e.drawn[i].image) } } }
     if c.text { e.rewrite() }
 }
@@ -227,12 +234,11 @@ priv fn Engine.set(mut e: Engine, layer: i64, field: str, v: std.json.Value, mut
         if f.key.is_empty() { e.show_effect(i, f.effect, v, mut c); return }
         if f.pass >= e.scene.layers[i].effects[f.effect].passes.len() { return }
         let .Some(old) = (match e.scene.layers[i].effects[f.effect].passes[f.pass].material.constants.get_view(f.key) { .Some(b) => .Some(json.floats(b.get(e.props))), .None => .None }) else { return }
-        // Constants are part of the prepared draws. Fades creep to their end by ever smaller steps,
-        // which are not worth preparing for.
+        // Fades creep to their end by ever smaller steps, which are not worth a change.
         let new = json.floats(v)
         let moved = old.len() != new.len()
         for k in 0..std.num.min(old.len(), new.len()) { if std.f32.abs(old[k] - new[k]) > 0.001 { moved = true } }
-        if moved { e.scene.layers[i].effects[f.effect].passes[f.pass].material.constants.insert(f.key.clone(), fixed(v)); c.rebuild = true }
+        if moved { e.scene.layers[i].effects[f.effect].passes[f.pass].material.constants.insert(f.key.clone(), fixed(v)); c.tuned.push((i, f.effect, f.pass)) }
         return
     }
     if field.starts_with("video:") { if i < e.drawn.len() && e.drawn[i].image != NONE { for m in mut e.images[e.drawn[i].image].movie { direct(mut m, field[6..], v) } }; return }

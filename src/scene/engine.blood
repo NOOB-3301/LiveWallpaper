@@ -20,6 +20,8 @@ priv const PREVIOUS: u64 = 0
 priv const FRAME: u64 = 1
 priv const FRAME_NAME: str = "_rt_FullFrameBuffer"
 priv const OWN_NAME: str = "_rt_previous"
+/// The BLENDMODE of scene shaders that adds a layer to the screen.
+priv const ADD: i64 = 31
 /// Magnifies a parallax scene so that its shift does not uncover an edge.
 priv const PARALLAX_ZOOM: f32 = 1.06
 
@@ -153,13 +155,14 @@ priv struct Fill { vertex: bool, hole: Hole, what: Live }
 
 /// One draw of a scene shader: everything about it that does not change between frames.
 /// `sizes` are textures whose size it asks for without reading them.
-priv struct Item { pipeline: pf.mac.Id, vertex: Vec<Slot>, fragment: Vec<Slot>, sizes: Vec<Slot> = [], vs: Vec<u32>, fs: Vec<u32>, fills: Vec<Fill>, reads_frame: bool, moves: bool }
+priv struct Item { program: u64, pipeline: pf.mac.Id, vertex: Vec<Slot>, fragment: Vec<Slot>, sizes: Vec<Slot> = [], vs: Vec<u32>, fs: Vec<u32>, fills: Vec<Fill>, reads_frame: bool, moves: bool }
 
 @derive(Copy)
 priv struct Step { item: u64, target: u64 }
 @derive(Copy)
 priv struct Buffer { name: u64, scale: f32 }
-priv struct Chain { steps: Vec<Step>, buffers: Vec<Buffer> }
+/// `effect` is its place among the layer's effects; the steps are that effect's passes.
+priv struct Chain { effect: u64, steps: Vec<Step>, buffers: Vec<Buffer> }
 
 @derive(Copy)
 priv struct Spot { world: mat.M4, size: [f32; 2], anchor: [f32; 2], color: [f32; 3], alpha: f32, compose: bool }
@@ -477,6 +480,14 @@ priv fn Engine.build(mut e: Engine, i: u64) -> Drawn needs { std.sys.Fs, pf.gpu.
         }
         _ => { return d }
     }
+    // "Add" is what the GPU's own blending does, without the copy of the screen that a shader needs.
+    // Only the shader may go past full brightness.
+    let l = e.scene.layers[i]
+    let steady = !(e.scene.scripts.any { s => s.layer == l.id && s.field == "color" }) && !(e.scene.tracks.any { t => t.layer == l.id && t.field == "color" })
+    if (m.combos.lookup("BLENDMODE") ?? 0) == ADD && steady && !(l.color.vec3(e.props, [1.0, 1.0, 1.0]).any { c => c * l.brightness > 1.0 }) {
+        let _ = m.combos.remove("BLENDMODE")
+        m.blend = .Additive
+    }
     d.blend = m.blend
     if !m.textures.is_empty() && !m.textures[0].is_empty() && !m.textures[0].starts_with("_rt_") { d.image = e.image(m.textures[0], .Grey) }
     let (samples, blend) = (e.samples, m.blend)
@@ -495,11 +506,12 @@ priv fn Engine.build(mut e: Engine, i: u64) -> Drawn needs { std.sys.Fs, pf.gpu.
         d.base_fx = e.item(plain, .Disabled, 1, [], false) ?? NONE
     }
     let effects = e.scene.layers[i].effects.clone()
-    for x in mut effects {
+    for n in 0..effects.len() {
+        let x = effects[n].clone()
         if !x.visible.truthy(e.props) { continue }
         // The layer's own composite is what its effects have made so far.
         for p in mut x.passes { for t in mut p.material.textures { if t.starts_with("_rt_imageLayerComposite_${d.id}_") { t = OWN_NAME } } }
-        match try { e.chain(x)? } { .Ok(c) => d.chains.push(move c), .Err(why) => e.warnings.push("layer $name: effect ${x.name} skipped: ${why.msg}") }
+        match try { e.chain(x, n)? } { .Ok(c) => d.chains.push(move c), .Err(why) => e.warnings.push("layer $name: effect ${x.name} skipped: ${why.msg}") }
     }
     d.spot = e.place(i, d.image)
     d.still = !d.chains.is_empty() && d.base != NONE && !e.items[d.base].reads_frame && (d.image == NONE || (e.images[d.image].frames.len() <= 1 && e.images[d.image].movie.is_empty())) && (d.base_fx == NONE || e.quiet(d.base_fx))
@@ -513,8 +525,8 @@ priv fn Engine.quiet(e: Engine, item: u64) -> bool {
     !t.reads_frame && !t.moves && !(t.fragment.any { s => s.src is .Image(i) && !e.images[i].movie.is_empty() })
 }
 
-priv fn Engine.chain(mut e: Engine, x: Effect) -> Chain needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
-    let c = Chain { steps: [], buffers: [Buffer { name: e.target_name(f.name), scale: std.f32.max(f.scale, 1.0) } for f in x.fbos] }
+priv fn Engine.chain(mut e: Engine, x: Effect, effect: u64) -> Chain needs { std.sys.Fs, pf.gpu.Metal, pf.mac.Objc, pf.mac.Cg, pf.mac.Av } fails { Error } {
+    let c = Chain { effect, steps: [], buffers: [Buffer { name: e.target_name(f.name), scale: std.f32.max(f.scale, 1.0) } for f in x.fbos] }
     for p in x.passes {
         let target = if p.target.is_empty() { NONE } else { e.target_name(p.target) }
         c.steps.push(Step { item: e.item(p.material, p.material.blend, 1, p.binds, true)?, target })
@@ -634,8 +646,10 @@ priv fn Engine.read_image(e: Engine, name: str, key: str, reads: pf.gpu.Reads) -
         }
         t.format = .Rgba8
     }
+    t.slim()
     let pictures: Vec<pf.mac.Id> = []
-    for i in 0..t.images.len() { pictures.push(e.gpu.upload(t, i, reads)?) }
+    // Each decoded picture goes as soon as the GPU has it: a sheet can be hundreds of megabytes.
+    for i in 0..t.images.len() { pictures.push(e.gpu.upload(t, i, reads)?); t.images[i] = [] }
     let seconds: f32 = 0.0
     for f in t.frames { seconds += f.seconds }
     Image { key: key.clone(), pictures, res: [t.width.to_f32(), t.height.to_f32(), t.image_width.to_f32(), t.image_height.to_f32()], frames: t.frames.clone(), seconds, sampler: (if t.clamp { 0 } else { 1 }) + (if t.nearest { 2 } else { 0 }) }
@@ -703,7 +717,7 @@ priv fn Engine.item(mut e: Engine, m: Material, blend: pf.gpu.Blend, samples: u6
         }
     }
     let msl = e.programs[p].msl
-    let t = Item { pipeline: pipe, vertex: slots(msl.vertex, from), fragment: slots(msl.fragment, from), vs: Vec.filled(msl.vertex.size / 4, 0u32), fs: Vec.filled(msl.fragment.size / 4, 0u32), fills: [], reads_frame: false, moves: false }
+    let t = Item { program: p, pipeline: pipe, vertex: slots(msl.vertex, from), fragment: slots(msl.fragment, from), vs: Vec.filled(msl.vertex.size / 4, 0u32), fs: Vec.filled(msl.fragment.size / 4, 0u32), fills: [], reads_frame: false, moves: false }
     e.constants(m, msl.vertex, true, mut t.vs, mut t.fills)
     e.constants(m, msl.fragment, false, mut t.fs, mut t.fills)
     for f in t.fills {
@@ -734,6 +748,24 @@ priv fn Engine.constants(e: Engine, m: Material, s: shader.StageInfo, vertex: bo
         if v.is_empty() && u.name == "g_Brightness" { v.push(1.0) }
         hole(u).put(mut block, v)
     }
+}
+
+/// Takes over the constants of one effect pass, which leave everything else about its draw as it is.
+fn Engine.retune(mut e: Engine, i: u64, effect: u64, pass: u64) {
+    if i >= e.drawn.len() { return }
+    // An effect that is hidden or failed to load has no draws.
+    let .Some(c) = e.drawn[i].chains.find_index({ c => c.effect == effect }) else { return }
+    let item = e.drawn[i].chains[c].steps[pass].item
+    let m = e.scene.layers[i].effects[effect].passes[pass].material.clone()
+    let msl = e.programs[e.items[item].program].msl
+    let vs = Vec.filled(msl.vertex.size / 4, 0u32)
+    let fs = Vec.filled(msl.fragment.size / 4, 0u32)
+    let fills: Vec<Fill> = []
+    e.constants(m, msl.vertex, true, mut vs, mut fills)
+    e.constants(m, msl.fragment, false, mut fs, mut fills)
+    e.items[item].vs = vs
+    e.items[item].fs = fs
+    if e.drawn[i].kept is .Some(t) { e.pool.give(t); e.drawn[i].kept = .None }
 }
 
 /// Whether anything can change from one frame to the next.
